@@ -1,0 +1,141 @@
+Mini-AIL: research direction and v0.2 specification
+
+Revised draft, 29 December 2026
+
+Thesis
+
+A program should state what it computes separately from the constraints its execution must meet. The compiler should then choose a schedule and say exactly what kind of evidence supports each resource claim.
+
+The first target is deliberately narrow: peak memory for static-shape tensor programs on one CPU. Time, energy, communication, GPUs and distribution are out of scope until this works.
+
+Every claim below carries one of four labels:
+
+Label	Meaning
+Proven	Follows by argument from stated assumptions
+Observed	Run or measured in a single-core NumPy 2.5.4 sandbox
+Design	A choice we are making, not yet implemented
+Conjecture	Believed or hoped, not established
+
+What the repository shows today
+
+Observed. Mini_AIL.py and 1mini_ail.py both run. The canonical seven-node feed-forward block gives 11,275,763,712 FLOPs and 2,828,009,472 logical bytes under the stated cost conventions.
+
+The following gaps should be closed before building further.
+
+Finding	Consequence
+Two divergent implementations, plus a byte-identical copy of the small one and a third copy of the large one pasted into readmeinstr.txt	No single source of truth
+No test files or independent reference implementation in the repository	The README’s “Tested” and “Passed” rows cannot be reproduced
+mini_ail.py, lang-2.py and ffn.lisp are referenced but absent	The quickstart fails as written
+The README says time and predict are not wired in; 1mini_ail.py defines both	Status table is out of date
+Renaming a node, or swapping two independent nodes, changes the JSON	Serialization is deterministic, not canonical
+from_graph silently drops unknown fields such as effects or budget	Future annotations could be lost without an error
+matmul(x,,w) is accepted	Parser is too lenient
+Only the last node is an output; earlier unused nodes still execute	No explicit output syntax
+rmsnorm([1e20, 1e20]) returns zeros because x*x overflows float32; silu(-inf) returns NaN	Exact cost accounting says nothing about numerical correctness
+run keeps every intermediate, and no peak-memory figure is computed	The budget feature has no foundation yet
+
+Logical bytes measure traffic, summed over operations. They are not memory footprint and must not be used as a budget.
+
+The first experiment has to change
+
+The previous plan compared a plain graph, a graph with resource annotations, and a graph with annotations and effects.
+
+Proven for the current operation set. This cannot show a difference from effects, because all five operations are pure. Effect labels carry no information the compiler lacks. Cost annotations derived from shapes add nothing either, since the graph already determines them.
+
+What the graph does not contain is the user’s constraint. The testable question is therefore: given a memory budget, can the compiler pick a schedule that meets it, and at what cost in time and numerical agreement?
+
+First result: budgeted execution of the feed-forward block
+
+Let X be the normalized input (B×H), U and G the up and gate weights (H×I), and D the down weights (I×H). Split the I dimension into chunks of width c.
+
+Proven over the real numbers. Elementwise operations commute with taking a block of columns, and matrix multiplication sums over blocks. Hence
+
+(XU ⊙ silu(XG)) D = Σⱼ (XUⱼ ⊙ silu(XGⱼ)) Dⱼ
+
+where Uⱼ and Gⱼ are column blocks and Dⱼ the matching row block. This does not imply bitwise equality in floating point.
+
+Observed at B=8, H=1024, I=16384, float32:
+
+Schedule	Traced peak (bytes)	Max relative difference
+Keep every intermediate	2,197,446	reference
+c = 4096	590,628	4.7e-7
+c = 1024	197,412	5.9e-7
+c = 256	107,568	5.1e-7
+
+The difference is the largest absolute error divided by the largest absolute output. Median times ranged from about 56 to 80 ms across two runs, with no consistent ordering between schedules; this is too noisy to support a speed claim.
+
+For the chunked NumPy kernel the measurements fit
+
+peak bytes ≈ 4 · max(2BH + 4Bc, 3BH + Bc)
+
+The formula was derived after seeing the first measurements. It was then checked on seven further shape and chunk combinations, where the excess over the formula was between 804 and 1,072 bytes. It is an empirical model of this kernel on this NumPy version, not a proven bound. Traced memory covers allocations visible to Python’s tracemalloc and excludes inputs, weights and any BLAS internal buffers.
+
+What this says about the 2 GiB example
+
+Proven arithmetic. The canonical block’s three float32 weight matrices occupy 2,818,572,288 bytes, about 2.63 GiB. A budget of 2 GiB cannot be met while all weights are resident, whatever the activation schedule.
+
+A budget must therefore say what it counts:
+
+budget { activations <= 1 MiB, weights = resident }
+
+Weight streaming or lower precision would be separate transformations with their own rules. For activations at canonical size, the model predicts 819,200 bytes at c = 1024, against 4,456,448 when every intermediate is kept. The 819,200 figure has not been measured.
+
+Specification v0.2 (Design)
+
+Syntax
+
+program  := decl+ node+ "output" ident ("," ident)* budget?
+decl     := ("input" | "param") ident ":" "f32" "[" nat "," nat "]"
+node     := ident "=" op "(" ident ("," ident)* ")"
+budget   := "budget" "{" "activations" "<=" nat unit "}"
+
+Each identifier is defined once, before use. Empty arguments and unknown fields are errors.
+
+Types
+
+Operation	Premises	Result
+rmsnorm, silu	a : f32[m,n]	f32[m,n]
+add, multiply	a, b : f32[m,n]	f32[m,n]
+matmul	a : f32[m,k], b : f32[k,n]	f32[m,n]
+
+Effects
+
+All v0.2 operations have the empty effect set, so no effect syntax is included yet. Effects enter in v0.3 together with the first operation that needs them: an in-place write, a KV-cache update or random dropout. Each creates a rule the compiler must obey. For example, a random operation cannot be recomputed unless its random state is preserved.
+
+Memory semantics
+
+Fix an execution order v₁ … vₙ. Let Lₖ contain vₖ and every earlier value that is still needed by vₖ, by a later node, or as an output. Let w(vₖ) be the declared temporary workspace of the kernel. Then
+
+P = maxₖ ( Σ over v in Lₖ of size(v) + w(vₖ) )
+
+Proven, relative to a model: P bounds activation memory if values are freed at last use and each kernel allocates at most w beyond its output. The second premise is a property of the backend and has to be checked for each kernel.
+
+Without w, the canonical liveness peak is 2,752,512 bytes. That is a lower figure than the true requirement of kernels that allocate temporaries, such as the NumPy silu.
+
+Schedules and equivalence
+
+A schedule may reorder independent pure nodes or apply the chunking identity above. Each rewrite must state its equivalence: exact, bitwise, or numerical within a tolerance on specified tests. Chunking is exact over the reals and, so far, only tested numerically in float32.
+
+Claim kinds
+
+The compiler reports every resource figure as bound (proved under listed assumptions), estimate (from a model) or measurement (with machine and repetitions). If it cannot establish a budget, it rejects the program or says that the budget is unverified.
+
+Related work and the open question
+
+None of the ingredients is new. Memory-budgeted scheduling and rematerialization are studied in Checkmate and MOCCASIN, mainly as optimization over computation graphs. Automatic amortized resource analysis infers cost bounds from types, and recent work extends it to exceptions and effect handlers. The calf framework treats specification of cost and behaviour in one type theory. Halide separates algorithm from schedule.
+
+Conjecture. A useful contribution may lie in schedules that carry checkable certificates for both memory and equivalence: the planner may be heuristic, while a small checker validates its output. A systematic literature search is needed before calling this new.
+
+The links in the earlier memo have not been checked here and should be verified before reuse.
+
+Plan and success criteria
+
+Step	Deliverable	Passes when
+1	One implementation, explicit outputs, strict parser, committed tests	A clean clone reproduces every README claim
+2	Liveness analysis and freeing at last use	Traced peak never exceeds P plus a stated fixed overhead on randomized shapes
+3	Per-kernel workspace declarations	Each w is tested over a shape grid
+4	Chunked schedule chosen from the budget	All feasible budgets are met; infeasible ones are rejected
+5	Repeated timing on at least two machines	Overhead reported with spread
+6	First effectful operation	An illegal rewrite is rejected by a test
+
+Hardware capabilities, energy, latency guarantees and additional backends wait until steps 1 to 4 pass.
