@@ -1,0 +1,4548 @@
+From 33bc5e8bea8a756dff0c96235b0436084e264afc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 22:58:32 +0000
+Subject: [PATCH 1/4] Merge the two implementations into mini_ail.py; add tests
+ and README
+
+- One module, based on 1mini_ail.py; duplicates and pasted notes removed
+- Breaking: source programs must end with an 'output' statement
+- Strict parser; unknown graph fields are rejected
+- rmsnorm no longer overflows on large values; silu(-inf) is 0
+- time() no longer includes graph validation
+- verify() requires equal shapes; predict() rejects booleans
+---
+ .gitignore                           |   2 +
+ 1mini_ail.py                         | 737 ---------------------------
+ Mini_AIL.py                          | 119 -----
+ README.md                            |  81 +++
+ ReadMe.txt                           | 247 ---------
+ ReadMe2.txt                          |   2 -
+ deepseek_markdown_20261229_dfbbcd.md |  46 --
+ deepseek_python_20261229_4a12a8.py   | 119 -----
+ readmeinstr.txt => mini_ail.py       | 333 ++++++------
+ requirements.txt                     |   1 +
+ test_mini_ail.py                     | 165 ++++++
+ 11 files changed, 422 insertions(+), 1430 deletions(-)
+ create mode 100644 .gitignore
+ delete mode 100644 1mini_ail.py
+ delete mode 100644 Mini_AIL.py
+ create mode 100644 README.md
+ delete mode 100644 ReadMe.txt
+ delete mode 100644 ReadMe2.txt
+ delete mode 100644 deepseek_markdown_20261229_dfbbcd.md
+ delete mode 100644 deepseek_python_20261229_4a12a8.py
+ rename readmeinstr.txt => mini_ail.py (70%)
+ create mode 100644 requirements.txt
+ create mode 100644 test_mini_ail.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..7a60b85
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++__pycache__/
++*.pyc
+diff --git a/1mini_ail.py b/1mini_ail.py
+deleted file mode 100644
+index 159832b..0000000
+--- a/1mini_ail.py
++++ /dev/null
+@@ -1,737 +0,0 @@
+-"""Mini-AIL v0.1: canonical, cost-aware tensor IR reference implementation."""
+-
+-import json
+-import math
+-import re
+-import statistics
+-import time as _time
+-
+-import numpy as np
+-
+-VERSION = "0.1"
+-DTYPE = "float32"
+-
+-SUPPORTED_OPS = {
+-    "rmsnorm", "matmul", "silu", "multiply", "add"
+-}
+-
+-CANONICAL_FFN = """
+-input input = [8, 8192]
+-param up    = [8192, 28672]
+-param gate  = [8192, 28672]
+-param down  = [28672, 8192]
+-n0 = rmsnorm(input)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-n6 = add(input, n5)
+-"""
+-
+-SMALL_FFN = """
+-input input = [2, 512]
+-param up    = [512, 1024]
+-param gate  = [512, 1024]
+-param down  = [1024, 512]
+-n0 = rmsnorm(input)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-n6 = add(input, n5)
+-"""
+-
+-_DECL_RE = re.compile(
+-    r"^(input|param)\s+([A-Za-z_]\w*)\s*=\s*(\[[0-9,\s]+\])$"
+-)
+-
+-_NODE_RE = re.compile(
+-    r"^([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\((.*?)\)$"
+-)
+-
+-
+-# ------------------------------------------------------------
+-# Shape and graph validation
+-# ------------------------------------------------------------
+-
+-def _shape(value, label="shape"):
+-    if not isinstance(value, (list, tuple)) or not value:
+-        raise ValueError(f"{label} must be a non-empty list")
+-
+-    result = []
+-
+-    for dim in value:
+-        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+-            raise ValueError(
+-                f"{label} dimensions must be positive integers"
+-            )
+-        result.append(int(dim))
+-
+-    return result
+-
+-
+-def _numel(shape):
+-    return math.prod(shape)
+-
+-
+-def _infer(op, arg_shapes):
+-    if op in {"rmsnorm", "silu"}:
+-        if len(arg_shapes) != 1:
+-            raise ValueError(f"{op} expects 1 argument")
+-        return list(arg_shapes[0])
+-
+-    if op in {"multiply", "add"}:
+-        if len(arg_shapes) != 2:
+-            raise ValueError(f"{op} expects 2 arguments")
+-
+-        if arg_shapes[0] != arg_shapes[1]:
+-            raise ValueError(
+-                f"{op} requires identical shapes: {arg_shapes}"
+-            )
+-
+-        return list(arg_shapes[0])
+-
+-    if op == "matmul":
+-        if len(arg_shapes) != 2:
+-            raise ValueError("matmul expects 2 arguments")
+-
+-        left, right = arg_shapes
+-
+-        if len(left) != 2 or len(right) != 2:
+-            raise ValueError("matmul supports rank-2 tensors only")
+-
+-        if left[1] != right[0]:
+-            raise ValueError(
+-                f"matmul dimensions do not match: {left}, {right}"
+-            )
+-
+-        return [left[0], right[1]]
+-
+-    raise ValueError(f"unsupported operation: {op}")
+-
+-
+-def from_graph(graph):
+-    """Validate and normalize a serialized graph."""
+-
+-    if not isinstance(graph, dict):
+-        raise ValueError("graph must be an object")
+-
+-    if graph.get("version") != VERSION:
+-        raise ValueError(
+-            f"unsupported graph version: {graph.get('version')!r}"
+-        )
+-
+-    raw_inputs = graph.get("inputs")
+-    raw_nodes = graph.get("nodes")
+-    raw_outputs = graph.get("outputs")
+-
+-    if not isinstance(raw_inputs, list):
+-        raise ValueError("graph inputs must be a list")
+-
+-    if not isinstance(raw_nodes, list):
+-        raise ValueError("graph nodes must be a list")
+-
+-    if not isinstance(raw_outputs, list) or not raw_outputs:
+-        raise ValueError("graph outputs must be a non-empty list")
+-
+-    inputs = []
+-    nodes = []
+-    known = {}
+-
+-    for item in raw_inputs:
+-        if not isinstance(item, dict):
+-            raise ValueError("input declarations must be objects")
+-
+-        ident = item.get("id")
+-        kind = item.get("kind")
+-
+-        if not isinstance(ident, str) or not ident:
+-            raise ValueError("input id must be a non-empty string")
+-
+-        if ident in known:
+-            raise ValueError(f"duplicate identifier: {ident}")
+-
+-        if kind not in {"input", "param"}:
+-            raise ValueError(f"invalid input kind: {kind!r}")
+-
+-        dtype = item.get("dtype", DTYPE)
+-
+-        if dtype != DTYPE:
+-            raise ValueError(f"only {DTYPE} is supported")
+-
+-        shape = _shape(item.get("shape"), f"{ident} shape")
+-
+-        inputs.append({
+-            "id": ident,
+-            "kind": kind,
+-            "name": str(item.get("name", ident)),
+-            "shape": shape,
+-            "dtype": dtype,
+-        })
+-
+-        known[ident] = shape
+-
+-    for item in raw_nodes:
+-        if not isinstance(item, dict):
+-            raise ValueError("nodes must be objects")
+-
+-        ident = item.get("id")
+-        op = item.get("op")
+-        args = item.get("args")
+-
+-        if not isinstance(ident, str) or not ident:
+-            raise ValueError("node id must be a non-empty string")
+-
+-        if ident in known:
+-            raise ValueError(f"duplicate identifier: {ident}")
+-
+-        if op not in SUPPORTED_OPS:
+-            raise ValueError(f"unsupported operation: {op!r}")
+-
+-        if not isinstance(args, list):
+-            raise ValueError(f"node {ident}: args must be a list")
+-
+-        if not all(isinstance(arg, str) for arg in args):
+-            raise ValueError(f"node {ident}: arguments must be strings")
+-
+-        if any(arg not in known for arg in args):
+-            raise ValueError(
+-                f"node {ident}: undefined or forward reference"
+-            )
+-
+-        inferred = _infer(
+-            op,
+-            [known[arg] for arg in args]
+-        )
+-
+-        declared = _shape(item.get("shape"), f"{ident} shape")
+-
+-        if declared != inferred:
+-            raise ValueError(
+-                f"node {ident}: declared shape {declared}, "
+-                f"inferred shape {inferred}"
+-            )
+-
+-        dtype = item.get("dtype", DTYPE)
+-
+-        if dtype != DTYPE:
+-            raise ValueError(f"node {ident}: only {DTYPE} is supported")
+-
+-        nodes.append({
+-            "id": ident,
+-            "op": op,
+-            "args": list(args),
+-            "shape": inferred,
+-            "dtype": dtype,
+-        })
+-
+-        known[ident] = inferred
+-
+-    for output in raw_outputs:
+-        if not isinstance(output, str) or output not in known:
+-            raise ValueError(f"invalid graph output: {output!r}")
+-
+-    return {
+-        "version": VERSION,
+-        "inputs": inputs,
+-        "nodes": nodes,
+-        "outputs": list(raw_outputs),
+-    }
+-
+-
+-# ------------------------------------------------------------
+-# DSL parser
+-# ------------------------------------------------------------
+-
+-def build(source):
+-    """Parse Mini-AIL DSL into a canonical graph."""
+-
+-    if not isinstance(source, str):
+-        raise TypeError("source must be a string")
+-
+-    inputs = []
+-    nodes = []
+-    known = {}
+-    outputs = []
+-
+-    for line_no, raw in enumerate(source.splitlines(), 1):
+-        line = raw.split("#", 1)[0].strip()
+-
+-        if not line:
+-            continue
+-
+-        decl = _DECL_RE.match(line)
+-
+-        if decl:
+-            kind, name, shape_text = decl.groups()
+-
+-            if name in known:
+-                raise ValueError(
+-                    f"line {line_no}: duplicate identifier {name}"
+-                )
+-
+-            shape = _shape(
+-                json.loads(shape_text),
+-                f"line {line_no} shape"
+-            )
+-
+-            inputs.append({
+-                "id": name,
+-                "kind": kind,
+-                "name": name,
+-                "shape": shape,
+-                "dtype": DTYPE,
+-            })
+-
+-            known[name] = shape
+-            continue
+-
+-        match = _NODE_RE.match(line)
+-
+-        if not match:
+-            raise ValueError(
+-                f"line {line_no}: cannot parse {line!r}"
+-            )
+-
+-        node_id, op, args_text = match.groups()
+-
+-        if node_id in known:
+-            raise ValueError(
+-                f"line {line_no}: duplicate identifier {node_id}"
+-            )
+-
+-        if op not in SUPPORTED_OPS:
+-            raise ValueError(
+-                f"line {line_no}: unsupported operation {op}"
+-            )
+-
+-        args = [
+-            arg.strip()
+-            for arg in args_text.split(",")
+-            if arg.strip()
+-        ]
+-
+-        if any(arg not in known for arg in args):
+-            raise ValueError(
+-                f"line {line_no}: undefined or forward reference"
+-            )
+-
+-        shape = _infer(
+-            op,
+-            [known[arg] for arg in args]
+-        )
+-
+-        nodes.append({
+-            "id": node_id,
+-            "op": op,
+-            "args": args,
+-            "shape": shape,
+-            "dtype": DTYPE,
+-        })
+-
+-        known[node_id] = shape
+-        outputs = [node_id]
+-
+-    if not inputs:
+-        raise ValueError("graph must declare at least one input")
+-
+-    if not nodes:
+-        raise ValueError("graph must contain at least one node")
+-
+-    return from_graph({
+-        "version": VERSION,
+-        "inputs": inputs,
+-        "nodes": nodes,
+-        "outputs": outputs,
+-    })
+-
+-
+-def to_graph(source):
+-    """Convert DSL source into a canonical graph."""
+-    return build(source)
+-
+-
+-def canonical_json(graph, indent=2):
+-    """Return deterministic JSON for a graph."""
+-
+-    graph = from_graph(graph)
+-
+-    return json.dumps(
+-        graph,
+-        sort_keys=True,
+-        indent=indent,
+-        separators=(",", ":") if indent is None else None
+-    )
+-
+-
+-# ------------------------------------------------------------
+-# Analytical cost model
+-# ------------------------------------------------------------
+-
+-def _node_cost(node, shapes):
+-    op = node["op"]
+-    out_n = _numel(node["shape"])
+-
+-    if op == "matmul":
+-        m, k = shapes[node["args"][0]]
+-        _, n = shapes[node["args"][1]]
+-
+-        flops = 2 * m * k * n
+-        logical_bytes = 4 * (m * k + k * n + m * n)
+-
+-    elif op in {"rmsnorm", "silu"}:
+-        flops = 4 * out_n
+-        logical_bytes = 8 * out_n
+-
+-    elif op in {"multiply", "add"}:
+-        flops = out_n
+-        logical_bytes = 12 * out_n
+-
+-    else:
+-        raise ValueError(f"unsupported operation: {op}")
+-
+-    return flops, logical_bytes
+-
+-
+-def count(graph):
+-    """Count analytical FLOPs and logical bytes."""
+-
+-    graph = from_graph(graph)
+-
+-    shapes = {
+-        item["id"]: item["shape"]
+-        for item in graph["inputs"]
+-    }
+-
+-    rows = []
+-    total_flops = 0
+-    total_bytes = 0
+-
+-    for node in graph["nodes"]:
+-        flops, nbytes = _node_cost(node, shapes)
+-
+-        rows.append({
+-            "id": node["id"],
+-            "op": node["op"],
+-            "flops": flops,
+-            "logical_bytes": nbytes,
+-        })
+-
+-        total_flops += flops
+-        total_bytes += nbytes
+-
+-        shapes[node["id"]] = node["shape"]
+-
+-    return {
+-        "version": VERSION,
+-        "nodes": rows,
+-        "total_flops": total_flops,
+-        "total_logical_bytes": total_bytes,
+-    }
+-
+-
+-# ------------------------------------------------------------
+-# NumPy execution
+-# ------------------------------------------------------------
+-
+-def _prepare(graph, feeds):
+-    graph = from_graph(graph)
+-
+-    if not isinstance(feeds, dict):
+-        raise TypeError("feeds must be a dictionary")
+-
+-    expected = {
+-        item["id"]: item
+-        for item in graph["inputs"]
+-    }
+-
+-    missing = sorted(set(expected) - set(feeds))
+-    extra = sorted(set(feeds) - set(expected))
+-
+-    if missing:
+-        raise ValueError(f"missing feeds: {missing}")
+-
+-    if extra:
+-        raise ValueError(f"unexpected feeds: {extra}")
+-
+-    values = {}
+-
+-    for ident, spec in expected.items():
+-        arr = np.asarray(feeds[ident], dtype=np.float32)
+-
+-        if list(arr.shape) != spec["shape"]:
+-            raise ValueError(
+-                f"feed {ident} has shape {list(arr.shape)}, "
+-                f"expected {spec['shape']}"
+-            )
+-
+-        values[ident] = arr
+-
+-    return graph, values
+-
+-
+-def run(graph, feeds):
+-    """Execute a graph using NumPy float32 operations."""
+-
+-    graph, values = _prepare(graph, feeds)
+-
+-    for node in graph["nodes"]:
+-        args = [
+-            values[arg]
+-            for arg in node["args"]
+-        ]
+-
+-        op = node["op"]
+-
+-        if op == "rmsnorm":
+-            x = args[0]
+-            mean_sq = np.mean(
+-                np.square(x),
+-                axis=-1,
+-                keepdims=True
+-            )
+-            result = x / np.sqrt(mean_sq + np.float32(1e-5))
+-
+-        elif op == "matmul":
+-            result = np.matmul(args[0], args[1])
+-
+-        elif op == "silu":
+-            x = args[0]
+-            result = x / (1.0 + np.exp(-x))
+-
+-        elif op == "multiply":
+-            result = args[0] * args[1]
+-
+-        elif op == "add":
+-            result = args[0] + args[1]
+-
+-        else:
+-            raise ValueError(f"unsupported operation: {op}")
+-
+-        values[node["id"]] = np.asarray(
+-            result,
+-            dtype=np.float32
+-        )
+-
+-    return {
+-        ident: values[ident]
+-        for ident in graph["outputs"]
+-    }
+-
+-
+-# ------------------------------------------------------------
+-# Verification
+-# ------------------------------------------------------------
+-
+-def verify(actual, reference, rtol=1e-4, atol=1e-5):
+-    """Compare arrays or output dictionaries."""
+-
+-    if isinstance(actual, dict) and isinstance(reference, dict):
+-        if set(actual) != set(reference):
+-            raise AssertionError("output keys differ")
+-
+-        for key in actual:
+-            np.testing.assert_allclose(
+-                actual[key],
+-                reference[key],
+-                rtol=rtol,
+-                atol=atol,
+-                err_msg=f"output {key} differs"
+-            )
+-
+-        return True
+-
+-    np.testing.assert_allclose(
+-        actual,
+-        reference,
+-        rtol=rtol,
+-        atol=atol
+-    )
+-
+-    return True
+-
+-
+-# ------------------------------------------------------------
+-# Runtime measurement
+-# ------------------------------------------------------------
+-
+-def time(graph, feeds, n=5):
+-    """Measure end-to-end CPU execution time in seconds."""
+-
+-    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+-        raise ValueError("n must be a positive integer")
+-
+-    graph, feeds = _prepare(graph, feeds)
+-
+-    run(graph, feeds)  # Warm-up
+-
+-    samples = []
+-
+-    for _ in range(n):
+-        start = _time.perf_counter()
+-        run(graph, feeds)
+-        samples.append(_time.perf_counter() - start)
+-
+-    return {
+-        "unit": "seconds",
+-        "iterations": n,
+-        "samples": samples,
+-        "median": statistics.median(samples),
+-        "mean": statistics.mean(samples),
+-        "min": min(samples),
+-    }
+-
+-
+-# ------------------------------------------------------------
+-# Calibration-based prediction
+-# ------------------------------------------------------------
+-
+-def _calibration_key(node, shapes):
+-    """Generate op|M|K|N|dtype calibration key."""
+-
+-    op = node["op"]
+-    arg_shapes = [
+-        shapes[arg]
+-        for arg in node["args"]
+-    ]
+-
+-    if op == "matmul":
+-        m, k = arg_shapes[0]
+-        _, n = arg_shapes[1]
+-
+-    else:
+-        out = node["shape"]
+-        m = _numel(out[:-1]) if len(out) > 1 else 1
+-        k = out[-1]
+-        n = 1
+-
+-    return f"{op}|{m}|{k}|{n}|{node['dtype']}"
+-
+-
+-def predict(graph, calib_db):
+-    """Estimate runtime by summing per-node calibration medians.
+-
+-    Example calibration database:
+-
+-        {
+-            "matmul|2|512|1024|float32": [
+-                0.0010,
+-                0.0011,
+-                0.0009
+-            ]
+-        }
+-
+-    Entries may be:
+-      - a list of measurements in seconds;
+-      - a single numeric measurement;
+-      - a dictionary containing {"median": seconds}.
+-
+-    This is a simple node-wise estimate, not a full-graph
+-    hardware latency prediction.
+-    """
+-
+-    graph = from_graph(graph)
+-
+-    if not isinstance(calib_db, dict):
+-        raise TypeError("calib_db must be a dictionary")
+-
+-    shapes = {
+-        item["id"]: item["shape"]
+-        for item in graph["inputs"]
+-    }
+-
+-    rows = []
+-    missing = []
+-    total = 0.0
+-
+-    for node in graph["nodes"]:
+-        key = _calibration_key(node, shapes)
+-        entry = calib_db.get(key)
+-
+-        estimate = None
+-
+-        if isinstance(entry, dict):
+-            if "median" in entry:
+-                estimate = float(entry["median"])
+-
+-        elif isinstance(entry, (int, float)):
+-            estimate = float(entry)
+-
+-        elif isinstance(entry, (list, tuple)) and entry:
+-            estimate = float(
+-                statistics.median(entry)
+-            )
+-
+-        if estimate is not None:
+-            if not math.isfinite(estimate) or estimate < 0:
+-                raise ValueError(
+-                    f"invalid calibration value for {key}"
+-                )
+-
+-            total += estimate
+-
+-        else:
+-            missing.append(key)
+-
+-        rows.append({
+-            "id": node["id"],
+-            "op": node["op"],
+-            "key": key,
+-            "predicted_seconds": estimate,
+-        })
+-
+-        shapes[node["id"]] = node["shape"]
+-
+-    return {
+-        "unit": "seconds",
+-        "method": "sum of per-node calibration medians",
+-        "nodes": rows,
+-        "missing_keys": sorted(set(missing)),
+-        "total_seconds": None if missing else total,
+-    }
+-
+-
+-# ------------------------------------------------------------
+-# Demo
+-# ------------------------------------------------------------
+-
+-def _demo():
+-    graph = build(SMALL_FFN)
+-
+-    rng = np.random.default_rng(7)
+-
+-    feeds = {
+-        "input": rng.standard_normal(
+-            (2, 512), dtype=np.float32
+-        ),
+-        "up": rng.standard_normal(
+-            (512, 1024), dtype=np.float32
+-        ) * 0.02,
+-        "gate": rng.standard_normal(
+-            (512, 1024), dtype=np.float32
+-        ) * 0.02,
+-        "down": rng.standard_normal(
+-            (1024, 512), dtype=np.float32
+-        ) * 0.02,
+-    }
+-
+-    print("Canonical graph:")
+-    print(canonical_json(graph))
+-
+-    print("\nAnalytical costs:")
+-    print(json.dumps(count(graph), indent=2))
+-
+-    print("\nExecution output shapes:")
+-    print({
+-        key: value.shape
+-        for key, value in run(graph, feeds).items()
+-    })
+-
+-    print("\nCPU timing:")
+-    print(json.dumps(time(graph, feeds, n=3), indent=2))
+-
+-
+-if __name__ == "__main__":
+-    _demo()
+\ No newline at end of file
+diff --git a/Mini_AIL.py b/Mini_AIL.py
+deleted file mode 100644
+index f91c6cd..0000000
+--- a/Mini_AIL.py
++++ /dev/null
+@@ -1,119 +0,0 @@
+-"""mini-AIL: a tiny AI-native tensor language.
+-Paste into any Python/NumPy sandbox: python3 mini_ail.py
+-"""
+-import numpy as np, math
+-
+-# ---- 1. shape rules ----
+-def shape_of(op, args, shapes):
+-    if op in ("rmsnorm", "silu"):
+-        return shapes[args[0]]
+-    if op in ("multiply", "add"):
+-        a, b = shapes[args[0]], shapes[args[1]]
+-        assert a == b, f"{op} mismatch {a} vs {b}"
+-        return a
+-    if op == "matmul":
+-        a, b = shapes[args[0]], shapes[args[1]]
+-        assert a[1] == b[0], f"matmul {a}@{b}"
+-        return (a[0], b[1])
+-    raise ValueError(op)
+-
+-# ---- 2. cost rules (FLOPs, logical bytes) ----
+-def cost_of(op, args, shapes):
+-    if op == "matmul":
+-        (M, K), (_, N) = shapes[args[0]], shapes[args[1]]
+-        return 2*M*K*N, 4*(M*K + K*N + M*N)
+-    n = math.prod(shapes[args[0]])
+-    if op in ("rmsnorm", "silu"): return 4*n, 8*n
+-    if op == "multiply": return n, 12*n
+-    if op == "add": return n, 12*n
+-    raise ValueError(op)
+-
+-# ---- 3. kernels ----
+-def kernel(op, args, v):
+-    if op == "rmsnorm":
+-        x = v[args[0]]; return x / np.sqrt((x*x).mean(-1, keepdims=True) + 1e-5)
+-    if op == "silu":
+-        x = v[args[0]]; return x / (1 + np.exp(-x))
+-    if op == "multiply": return v[args[0]] * v[args[1]]
+-    if op == "add":      return v[args[0]] + v[args[1]]
+-    if op == "matmul":   return v[args[0]] @ v[args[1]]
+-    raise ValueError(op)
+-
+-# ---- 4. parser ----
+-def parse(src):
+-    ins, stmts = [], []
+-    for raw in src.strip().splitlines():
+-        line = raw.split("#")[0].strip()
+-        if not line: continue
+-        if line.split(" ", 1)[0] in ("input", "param"):
+-            kind, rest = line.split(" ", 1)
+-            name, dims = rest.split("=", 1)
+-            shape = tuple(int(d) for d in dims.strip().strip("[]").split(","))
+-            ins.append((name.strip(), kind, shape))
+-        else:
+-            lhs, rhs = line.split("=", 1)
+-            op, rest = rhs.strip().split("(", 1)
+-            args = tuple(a.strip() for a in rest.rstrip(")").split(",") if a.strip())
+-            stmts.append((lhs.strip(), op.strip(), args))
+-    return ins, stmts
+-
+-# ---- 5. static build (no arrays allocated) ----
+-def build(src):
+-    ins, stmts = parse(src)
+-    shapes = {n: s for n, _, s in ins}
+-    nodes = []
+-    for name, op, args in stmts:
+-        s = shape_of(op, args, shapes)
+-        fl, by = cost_of(op, args, shapes)
+-        nodes.append(dict(id=name, op=op, args=list(args), shape=list(s), flops=fl, bytes=by))
+-        shapes[name] = s
+-    return ins, nodes
+-
+-# ---- 6. execute ----
+-def run(src, feeds):
+-    ins, stmts = parse(src)
+-    shapes = {n: s for n, _, s in ins}
+-    vals = {n: feeds[n] for n, _, _ in ins}
+-    for name, op, args in stmts:
+-        s = shape_of(op, args, shapes)
+-        vals[name] = kernel(op, args, vals)
+-        shapes[name] = s
+-    return vals
+-
+-CANON = """
+-input x    = [8, 8192]
+-param up   = [8192, 28672]
+-param gate = [8192, 28672]
+-param down = [28672, 8192]
+-n0 = rmsnorm(x)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-out = add(x, n5)
+-"""
+-
+-SMALL = """
+-input x    = [2, 512]
+-param up   = [512, 1024]
+-param gate = [512, 1024]
+-param down = [1024, 512]
+-n0 = rmsnorm(x)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-out = add(x, n5)
+-"""
+-
+-if __name__ == "__main__":
+-    _, nodes = build(CANON)
+-    print(f"canonical FFN: {len(nodes)} nodes")
+-    print(f"  total FLOPs:  {sum(n['flops'] for n in nodes):,}")
+-    print(f"  total bytes:  {sum(n['bytes'] for n in nodes):,}")
+-    rng = np.random.default_rng(0)
+-    f = lambda *s: (rng.standard_normal(s) * 0.05).astype(np.float32)
+-    vals = run(SMALL, {"x": f(2,512), "up": f(512,1024), "gate": f(512,1024), "down": f(1024,512)})
+-    print(f"executed small FFN: out {vals['out'].shape}, finite={np.isfinite(vals['out']).all()}")
+\ No newline at end of file
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..b011e6c
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,81 @@
++# Mini-AIL v0.1
++
++A small proof of concept for a cost-aware tensor representation. One program
++text drives shape checking, FLOP and traffic counting, JSON serialization and
++NumPy execution.
++
++It is not a compiler, and it does not yet enforce or even compute memory
++budgets.
++
++## Run
++
++Requires Python 3 and NumPy.
++
++```bash
++pip install -r requirements.txt
++python3 mini_ail.py
++python3 -m unittest -v
++```
++
++Expected output of `python3 mini_ail.py`:
++
++```text
++canonical FFN: 7 nodes
++  total FLOPs:  11,275,763,712
++  total bytes:  2,828,009,472
++executed small FFN: out (2, 512), finite=True
++```
++
++## Language
++
++```text
++input input = [8, 8192]
++param up    = [8192, 28672]
++param gate  = [8192, 28672]
++param down  = [28672, 8192]
++n0 = rmsnorm(input)
++n1 = matmul(n0, up)
++n2 = matmul(n0, gate)
++n3 = silu(n2)
++n4 = multiply(n1, n3)
++n5 = matmul(n4, down)
++n6 = add(input, n5)
++output n6
++```
++
++One statement per line; `#` starts a comment. Names are defined once, before
++use. `output` is required, comes last and may list several names.
++
++| Operation | Shape rule | FLOPs | Logical bytes |
++|---|---|---:|---:|
++| `rmsnorm(x)` | same as `x` | 4N | 8N |
++| `silu(x)` | same as `x` | 4N | 8N |
++| `add(a, b)`, `multiply(a, b)` | equal shapes | N | 12N |
++| `matmul(a, b)` | (m,k), (k,n) → (m,n) | 2mkn | 4(mk + kn + mn) |
++
++N is the number of output elements. The FLOP figures are counting conventions.
++Logical bytes are tensor reads and writes summed over operations: they are
++neither DRAM traffic nor memory footprint. All tensors are float32.
++
++## Python interface
++
++| Function | Purpose |
++|---|---|
++| `build(source)` | parse source text into a graph (`to_graph` is an alias) |
++| `from_graph(graph)` | validate a graph; unknown fields are errors |
++| `canonical_json(graph)` | deterministic JSON |
++| `count(graph)` | FLOPs and logical bytes |
++| `run(graph, feeds)` | execute with NumPy |
++| `verify(actual, reference)` | compare shapes and values within a tolerance |
++| `time(graph, feeds)` | measure on this machine |
++| `predict(graph, calib_db)` | sum your own per-node timings; an estimate only |
++
++## Known limits
++
++- `canonical_json` is deterministic but not canonical: renaming a node or
++  reordering independent nodes changes the text.
++- `run` keeps every intermediate value until it returns.
++- Peak memory is not computed.
++- Non-finite values are not rejected; `matmul` can overflow float32.
++- Elementwise operations accept any equal shapes; `matmul` is rank 2 only.
++- CPU only. No GPU backend, no fusion or other optimization.
+diff --git a/ReadMe.txt b/ReadMe.txt
+deleted file mode 100644
+index 354d040..0000000
+--- a/ReadMe.txt
++++ /dev/null
+@@ -1,247 +0,0 @@
+-Here is a clean, honest README you can paste at the top of the repo (or into the folder where `mini_ail.py` lives). It presents the prototype as what it is—an executable proof of concept—without overselling it or drowning it in the earlier spec memos.
+-
+-```markdown
+-# mini-AIL v0.1
+-
+-A small, executable proof of concept for a **canonical, cost-aware intermediate
+-representation for AI computation**.
+-
+-One compact definition of a tensor program should drive:
+-
+-- static graph construction
+-- exact analytical cost accounting (FLOPs and logical tensor traffic)
+-- deterministic JSON serialization
+-- NumPy execution
+-- numerical verification against an independent reference
+-
+-The prototype is one Python file, uses only NumPy, and targets a single canonical
+-workload: a 7-node split feed-forward block (RMSNorm → two projections →
+-SiLU gate → elementwise multiply → down projection → residual add).
+-
+----
+-
+-## Status
+-
+-**Working prototype.** It demonstrates that the central mechanism works on a
+-small example. It is not a compiler, a serving engine, or a replacement for
+-existing ML frameworks.
+-
+-| Capability | Status |
+-|---|---|
+-| Canonical graph representation | Working |
+-| Deterministic JSON serialization | Tested |
+-| Operation / reference / shape validation | Tested for implemented cases |
+-| Analytical FLOP accounting | Tested, exact |
+-| Logical tensor traffic accounting | Tested, exact |
+-| NumPy execution | Tested |
+-| Numerical comparison with independent reference | Passed |
+-| GPU / accelerator backend | Not implemented |
+-| Hardware timing (`time`) and prediction (`predict`) | Not wired into mini-AIL yet |
+-| Compiler / production language | Not implemented |
+-
+----
+-
+-## Quickstart
+-
+-Requirements: Python 3 and NumPy.
+-
+-```bash
+-python3 mini_ail.py
+-```
+-
+-Expected output:
+-
+-```text
+-canonical FFN: 7 nodes
+-  total FLOPs:  11,275,763,712
+-  total bytes:  2,828,009,472
+-executed small FFN: out (2, 512), finite=True
+-```
+-
+-Additional checks (deterministic JSON, canonical IDs, validation errors) are
+-shown below.
+-
+----
+-
+-## The language in one glance
+-
+-One statement per line. Comments start with `#`.
+-
+-```text
+-input input = [8, 8192]
+-param up    = [8192, 28672]
+-param gate  = [8192, 28672]
+-param down  = [28672, 8192]
+-
+-n0 = rmsnorm(input)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-n6 = add(input, n5)
+-```
+-
+-- `input` declares a runtime tensor.
+-- `param` declares an explicit parameter input (no hidden weight globals).
+-- Each subsequent line names the result, the operation, and its arguments.
+-- Operations are pure; argument order and node order are preserved.
+-- Node IDs are taken from the left-hand side and must be unique.
+-
+-### Canonical operations
+-
+-| Op | Semantics | Shape rule |
+-|---|---|---|
+-| `rmsnorm` | `x / sqrt(mean(x², axis=-1) + 1e-5)` | same as input |
+-| `matmul` | `A @ W` | `(M, K) @ (K, N) → (M, N)`, rank-2 only |
+-| `silu` | `x / (1 + exp(-x))` | same as input |
+-| `multiply` | elementwise `a * b` | exact equal shape |
+-| `add` | elementwise `a + b` | exact equal shape |
+-
+-`rmsnorm` uses a fixed `eps = 1e-5`. Rank > 2, broadcasting beyond exact shape
+-equality, dynamic shapes, and layout information are out of scope for v0.1.
+-
+----
+-
+-## Canonical graph schema
+-
+-`to_graph()` emits versioned, deterministic JSON:
+-
+-```json
+-{
+-  "version": "0.1",
+-  "inputs": [
+-    {"id": "input", "kind": "input", "name": "input", "shape": [8, 8192], "dtype": "float32"},
+-    {"id": "up",    "kind": "param", "name": "up",    "shape": [8192, 28672], "dtype": "float32"},
+-    {"id": "gate",  "kind": "param", "name": "gate",  "shape": [8192, 28672], "dtype": "float32"},
+-    {"id": "down",  "kind": "param", "name": "down",  "shape": [28672, 8192], "dtype": "float32"}
+-  ],
+-  "nodes": [
+-    {"id": "n0", "op": "rmsnorm",  "args": ["input"], "shape": [8, 8192],  "dtype": "float32"},
+-    {"id": "n1", "op": "matmul",   "args": ["n0", "up"],   "shape": [8, 28672], "dtype": "float32"},
+-    {"id": "n2", "op": "matmul",   "args": ["n0", "gate"], "shape": [8, 28672], "dtype": "float32"},
+-    {"id": "n3", "op": "silu",     "args": ["n2"],         "shape": [8, 28672], "dtype": "float32"},
+-    {"id": "n4", "op": "multiply", "args": ["n1", "n3"],   "shape": [8, 28672], "dtype": "float32"},
+-    {"id": "n5", "op": "matmul",   "args": ["n4", "down"], "shape": [8, 8192],  "dtype": "float32"},
+-    {"id": "n6", "op": "add",      "args": ["input", "n5"], "shape": [8, 8192], "dtype": "float32"}
+-  ],
+-  "outputs": ["n6"]
+-}
+-```
+-
+-Conventions:
+-
+-- `"args"` references previously declared input IDs or prior node IDs only.
+-- Input order and node order are preserved.
+-- JSON is dumped with sorted keys and fixed separators, so identical source and
+-  shapes produce byte-identical output.
+-- Cost data is not stored inside graph nodes; `build()` / `count` produce a
+-  separate cost report from the same node list.
+-
+----
+-
+-## Cost conventions (v0.1)
+-
+-Analytical, exact integer arithmetic from declared shapes. Logical bytes are
+-tensor traffic (read + write), **not** DRAM traffic—cache reuse is not modeled.
+-
+-| Op | FLOPs | Logical bytes |
+-|---|---:|---:|
+-| `rmsnorm` | `4N` | `8N` |
+-| `silu` | `4N` | `8N` |
+-| `multiply` | `N` | `12N` |
+-| `add` | `N` | `12N` |
+-| `matmul` | `2·M·K·N` | `(M·K + K·N + M·N)·4` |
+-
+-For the canonical FFN (`B=8`, `H=8192`, `I=28672`, float32):
+-
+-- **FLOPs:** `11,275,763,712`
+-- **Logical bytes:** `2,828,009,472`
+-
+-Those totals are reproduced exactly by the prototype.
+-
+----
+-
+-## Verified behavior
+-
+-Executed in a Python/NumPy sandbox:
+-
+-```text
+-canonical nodes: 7
+-deterministic: True
+-graph version: 0.1
+-FLOPs: 11,275,763,712
+-logical bytes: 2,828,009,472
+-small execution: (2, 512) finite= True
+-NumPy reference match: True
+-```
+-
+-Validation tests pass for these invalid cases:
+-
+-- missing feed for a declared input
+-- feed shape does not match the declared shape
+-- undefined identifier reference
+-- duplicate identifier
+-- matmul dimension mismatch
+-
+-The small FFN execution was also compared against an independently written
+-NumPy reference (`rtol=1e-5`, `atol=1e-6`) and matched.
+-
+----
+-
+-## Why this exists
+-
+-Execution code, cost estimators, and benchmarks are often implemented
+-separately. They drift: the planner counts one thing, the benchmark measures
+-another, and the runtime does a third.
+-
+-This prototype tests a simple idea: **define the computation once, then derive
+-execution, cost accounting, and serialization from the same canonical graph.**
+-The graph—not the Python function or a separate benchmark script—is the source
+-of truth.
+-
+-The individual components (matrix multiplication, RMSNorm, SiLU, graph
+-serialization, FLOP counting) already exist elsewhere. The point here is the
+-unification and the absence of drift.
+-
+----
+-
+-## Known limits
+-
+-- CPU / NumPy float32 only.
+-- One block type (the 7-node FFN); no attention block yet.
+-- No `time` / `predict` integration into mini-AIL. Timing and calibration
+-  measurements elsewhere in the repo exercise an earlier fused implementation,
+-  not this canonical split graph.
+-- Logical traffic is not hardware DRAM traffic.
+-- No GPU backend, no multi-chip scaling, no compiler.
+-- No optimizer, fusion, CSE, or dynamic shapes.
+-
+----
+-
+-## Possible next steps
+-
+-- Wire per-op `time` measurements and a shape-keyed `predict` lookup for the
+-  same canonical graph (closing the measure/predict loop on CPU).
+-- Add an independent graph validator that recomputes shapes from `args` and
+-  rejects stored-shape mismatches.
+-- Test a second frontend or a second CPU execution path emitting the same JSON
+-  graph.
+-- Only after that: evaluate a GPU backend or compare against existing IRs
+-  (ONNX, JAXPR, TVM Relax, tinygrad).
+-
+----
+-
+-## Context
+-
+-This prototype grew out of an earlier experiment in the same repository using
+-a tiny Lisp effect-handler interpreter (`lang-2.py`, `ffn.lisp`) to give one
+-block definition multiple interpretations (run / count / time). The Python
+-mini-AIL implementation is the smallest working version of the same principle:
+-one definition, deterministic graph, exact costs, executable NumPy, and
+-verification from the same source.
+-
+-It is meant to be read and run, not admired.
+-```
+-
+-That README keeps the repo's story straight: what was actually executed, what the numbers are, what's missing, and why anyone should care.
+\ No newline at end of file
+diff --git a/ReadMe2.txt b/ReadMe2.txt
+deleted file mode 100644
+index f503b36..0000000
+--- a/ReadMe2.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-
+-That README keeps the repo's story straight: what was actually executed, what the numbers are, what's missing, and why anyone should care.
+\ No newline at end of file
+diff --git a/deepseek_markdown_20261229_dfbbcd.md b/deepseek_markdown_20261229_dfbbcd.md
+deleted file mode 100644
+index 7bfd9c7..0000000
+--- a/deepseek_markdown_20261229_dfbbcd.md
++++ /dev/null
+@@ -1,46 +0,0 @@
+-# mini-AIL v0.1
+-
+-A small, executable proof of concept for a **canonical, cost-aware intermediate
+-representation for AI computation**.
+-
+-One compact definition of a tensor program should drive:
+-
+-- static graph construction
+-- exact analytical cost accounting (FLOPs and logical tensor traffic)
+-- deterministic JSON serialization
+-- NumPy execution
+-- numerical verification against an independent reference
+-
+-The prototype is one Python file, uses only NumPy, and targets a single canonical
+-workload: a 7-node split feed-forward block (RMSNorm → two projections →
+-SiLU gate → elementwise multiply → down projection → residual add).
+-
+----
+-
+-## Status
+-
+-**Working prototype.** It demonstrates that the central mechanism works on a
+-small example. It is not a compiler, a serving engine, or a replacement for
+-existing ML frameworks.
+-
+-| Capability | Status |
+-|---|---|
+-| Canonical graph representation | Working |
+-| Deterministic JSON serialization | Tested |
+-| Operation / reference / shape validation | Tested for implemented cases |
+-| Analytical FLOP accounting | Tested, exact |
+-| Logical tensor traffic accounting | Tested, exact |
+-| NumPy execution | Tested |
+-| Numerical comparison with independent reference | Passed |
+-| GPU / accelerator backend | Not implemented |
+-| Hardware timing (`time`) and prediction (`predict`) | Not wired into mini-AIL yet |
+-| Compiler / production language | Not implemented |
+-
+----
+-
+-## Quickstart
+-
+-Requirements: Python 3 and NumPy.
+-
+-```bash
+-python3 mini_ail.py
+\ No newline at end of file
+diff --git a/deepseek_python_20261229_4a12a8.py b/deepseek_python_20261229_4a12a8.py
+deleted file mode 100644
+index f91c6cd..0000000
+--- a/deepseek_python_20261229_4a12a8.py
++++ /dev/null
+@@ -1,119 +0,0 @@
+-"""mini-AIL: a tiny AI-native tensor language.
+-Paste into any Python/NumPy sandbox: python3 mini_ail.py
+-"""
+-import numpy as np, math
+-
+-# ---- 1. shape rules ----
+-def shape_of(op, args, shapes):
+-    if op in ("rmsnorm", "silu"):
+-        return shapes[args[0]]
+-    if op in ("multiply", "add"):
+-        a, b = shapes[args[0]], shapes[args[1]]
+-        assert a == b, f"{op} mismatch {a} vs {b}"
+-        return a
+-    if op == "matmul":
+-        a, b = shapes[args[0]], shapes[args[1]]
+-        assert a[1] == b[0], f"matmul {a}@{b}"
+-        return (a[0], b[1])
+-    raise ValueError(op)
+-
+-# ---- 2. cost rules (FLOPs, logical bytes) ----
+-def cost_of(op, args, shapes):
+-    if op == "matmul":
+-        (M, K), (_, N) = shapes[args[0]], shapes[args[1]]
+-        return 2*M*K*N, 4*(M*K + K*N + M*N)
+-    n = math.prod(shapes[args[0]])
+-    if op in ("rmsnorm", "silu"): return 4*n, 8*n
+-    if op == "multiply": return n, 12*n
+-    if op == "add": return n, 12*n
+-    raise ValueError(op)
+-
+-# ---- 3. kernels ----
+-def kernel(op, args, v):
+-    if op == "rmsnorm":
+-        x = v[args[0]]; return x / np.sqrt((x*x).mean(-1, keepdims=True) + 1e-5)
+-    if op == "silu":
+-        x = v[args[0]]; return x / (1 + np.exp(-x))
+-    if op == "multiply": return v[args[0]] * v[args[1]]
+-    if op == "add":      return v[args[0]] + v[args[1]]
+-    if op == "matmul":   return v[args[0]] @ v[args[1]]
+-    raise ValueError(op)
+-
+-# ---- 4. parser ----
+-def parse(src):
+-    ins, stmts = [], []
+-    for raw in src.strip().splitlines():
+-        line = raw.split("#")[0].strip()
+-        if not line: continue
+-        if line.split(" ", 1)[0] in ("input", "param"):
+-            kind, rest = line.split(" ", 1)
+-            name, dims = rest.split("=", 1)
+-            shape = tuple(int(d) for d in dims.strip().strip("[]").split(","))
+-            ins.append((name.strip(), kind, shape))
+-        else:
+-            lhs, rhs = line.split("=", 1)
+-            op, rest = rhs.strip().split("(", 1)
+-            args = tuple(a.strip() for a in rest.rstrip(")").split(",") if a.strip())
+-            stmts.append((lhs.strip(), op.strip(), args))
+-    return ins, stmts
+-
+-# ---- 5. static build (no arrays allocated) ----
+-def build(src):
+-    ins, stmts = parse(src)
+-    shapes = {n: s for n, _, s in ins}
+-    nodes = []
+-    for name, op, args in stmts:
+-        s = shape_of(op, args, shapes)
+-        fl, by = cost_of(op, args, shapes)
+-        nodes.append(dict(id=name, op=op, args=list(args), shape=list(s), flops=fl, bytes=by))
+-        shapes[name] = s
+-    return ins, nodes
+-
+-# ---- 6. execute ----
+-def run(src, feeds):
+-    ins, stmts = parse(src)
+-    shapes = {n: s for n, _, s in ins}
+-    vals = {n: feeds[n] for n, _, _ in ins}
+-    for name, op, args in stmts:
+-        s = shape_of(op, args, shapes)
+-        vals[name] = kernel(op, args, vals)
+-        shapes[name] = s
+-    return vals
+-
+-CANON = """
+-input x    = [8, 8192]
+-param up   = [8192, 28672]
+-param gate = [8192, 28672]
+-param down = [28672, 8192]
+-n0 = rmsnorm(x)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-out = add(x, n5)
+-"""
+-
+-SMALL = """
+-input x    = [2, 512]
+-param up   = [512, 1024]
+-param gate = [512, 1024]
+-param down = [1024, 512]
+-n0 = rmsnorm(x)
+-n1 = matmul(n0, up)
+-n2 = matmul(n0, gate)
+-n3 = silu(n2)
+-n4 = multiply(n1, n3)
+-n5 = matmul(n4, down)
+-out = add(x, n5)
+-"""
+-
+-if __name__ == "__main__":
+-    _, nodes = build(CANON)
+-    print(f"canonical FFN: {len(nodes)} nodes")
+-    print(f"  total FLOPs:  {sum(n['flops'] for n in nodes):,}")
+-    print(f"  total bytes:  {sum(n['bytes'] for n in nodes):,}")
+-    rng = np.random.default_rng(0)
+-    f = lambda *s: (rng.standard_normal(s) * 0.05).astype(np.float32)
+-    vals = run(SMALL, {"x": f(2,512), "up": f(512,1024), "gate": f(512,1024), "down": f(1024,512)})
+-    print(f"executed small FFN: out {vals['out'].shape}, finite={np.isfinite(vals['out']).all()}")
+\ No newline at end of file
+diff --git a/readmeinstr.txt b/mini_ail.py
+similarity index 70%
+rename from readmeinstr.txt
+rename to mini_ail.py
+index 5e853df..38ee8de 100644
+--- a/readmeinstr.txt
++++ b/mini_ail.py
+@@ -1,16 +1,8 @@
+-Absolutely. Below is the complete `mini_ail.py` source. Copy it into a plain-text editor and save it as **`mini_ail.py`** in your repository.
++"""Mini-AIL v0.1: a small, cost-aware tensor IR with a NumPy reference backend.
+ 
+-It implements the Mini-AIL v0.1 graph format, DSL parser, validation, analytical cost counting, NumPy execution, timing, calibration-based prediction, and output verification. It requires NumPy.
+-
+-**Install dependency:**
+-```bash
+-pip install numpy
+-```
+-
+-**`mini_ail.py`**
+-
+-```python
+-"""Mini-AIL v0.1: canonical, cost-aware tensor IR reference implementation."""
++Run "python3 mini_ail.py" for the demo and
++"python3 -m unittest -v" for the tests.
++"""
+ 
+ import json
+ import math
+@@ -39,6 +31,7 @@ n3 = silu(n2)
+ n4 = multiply(n1, n3)
+ n5 = matmul(n4, down)
+ n6 = add(input, n5)
++output n6
+ """
+ 
+ SMALL_FFN = """
+@@ -53,15 +46,21 @@ n3 = silu(n2)
+ n4 = multiply(n1, n3)
+ n5 = matmul(n4, down)
+ n6 = add(input, n5)
++output n6
+ """
+ 
++_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
++_IDENT_RE = re.compile(_IDENT)
+ _DECL_RE = re.compile(
+-    r"^(input|param)\s+([A-Za-z_]\w*)\s*=\s*(\[[0-9,\s]+\])$"
++    rf"(input|param)\s+({_IDENT})\s*=\s*"
++    r"\[\s*([0-9]+(?:\s*,\s*[0-9]+)*)\s*\]"
+ )
++_NODE_RE = re.compile(rf"({_IDENT})\s*=\s*({_IDENT})\s*\((.*)\)")
++_OUTPUT_RE = re.compile(rf"output\s+({_IDENT}(?:\s*,\s*{_IDENT})*)")
+ 
+-_NODE_RE = re.compile(
+-    r"^([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\((.*?)\)$"
+-)
++_GRAPH_KEYS = {"version", "inputs", "nodes", "outputs"}
++_INPUT_KEYS = {"id", "kind", "name", "shape", "dtype"}
++_NODE_KEYS = {"id", "op", "args", "shape", "dtype"}
+ 
+ 
+ # ------------------------------------------------------------
+@@ -124,12 +123,29 @@ def _infer(op, arg_shapes):
+     raise ValueError(f"unsupported operation: {op}")
+ 
+ 
++def _check_keys(obj, allowed, label):
++    unknown = sorted(str(key) for key in set(obj) - allowed)
++    if unknown:
++        raise ValueError(f"{label}: unknown fields {unknown}")
++
++
++def _check_ident(ident, label):
++    if (
++        not isinstance(ident, str)
++        or not _IDENT_RE.fullmatch(ident)
++        or ident == "output"
++    ):
++        raise ValueError(f"{label} is not a valid identifier: {ident!r}")
++
++
+ def from_graph(graph):
+     """Validate and normalize a serialized graph."""
+ 
+     if not isinstance(graph, dict):
+         raise ValueError("graph must be an object")
+ 
++    _check_keys(graph, _GRAPH_KEYS, "graph")
++
+     if graph.get("version") != VERSION:
+         raise ValueError(
+             f"unsupported graph version: {graph.get('version')!r}"
+@@ -139,11 +155,11 @@ def from_graph(graph):
+     raw_nodes = graph.get("nodes")
+     raw_outputs = graph.get("outputs")
+ 
+-    if not isinstance(raw_inputs, list):
+-        raise ValueError("graph inputs must be a list")
++    if not isinstance(raw_inputs, list) or not raw_inputs:
++        raise ValueError("graph inputs must be a non-empty list")
+ 
+-    if not isinstance(raw_nodes, list):
+-        raise ValueError("graph nodes must be a list")
++    if not isinstance(raw_nodes, list) or not raw_nodes:
++        raise ValueError("graph nodes must be a non-empty list")
+ 
+     if not isinstance(raw_outputs, list) or not raw_outputs:
+         raise ValueError("graph outputs must be a non-empty list")
+@@ -156,11 +172,12 @@ def from_graph(graph):
+         if not isinstance(item, dict):
+             raise ValueError("input declarations must be objects")
+ 
++        _check_keys(item, _INPUT_KEYS, "input declaration")
++
+         ident = item.get("id")
+         kind = item.get("kind")
+ 
+-        if not isinstance(ident, str) or not ident:
+-            raise ValueError("input id must be a non-empty string")
++        _check_ident(ident, "input id")
+ 
+         if ident in known:
+             raise ValueError(f"duplicate identifier: {ident}")
+@@ -173,12 +190,17 @@ def from_graph(graph):
+         if dtype != DTYPE:
+             raise ValueError(f"only {DTYPE} is supported")
+ 
++        name = item.get("name", ident)
++
++        if not isinstance(name, str):
++            raise ValueError(f"input {ident}: name must be a string")
++
+         shape = _shape(item.get("shape"), f"{ident} shape")
+ 
+         inputs.append({
+             "id": ident,
+             "kind": kind,
+-            "name": str(item.get("name", ident)),
++            "name": name,
+             "shape": shape,
+             "dtype": dtype,
+         })
+@@ -189,17 +211,18 @@ def from_graph(graph):
+         if not isinstance(item, dict):
+             raise ValueError("nodes must be objects")
+ 
++        _check_keys(item, _NODE_KEYS, "node")
++
+         ident = item.get("id")
+         op = item.get("op")
+         args = item.get("args")
+ 
+-        if not isinstance(ident, str) or not ident:
+-            raise ValueError("node id must be a non-empty string")
++        _check_ident(ident, "node id")
+ 
+         if ident in known:
+             raise ValueError(f"duplicate identifier: {ident}")
+ 
+-        if op not in SUPPORTED_OPS:
++        if not isinstance(op, str) or op not in SUPPORTED_OPS:
+             raise ValueError(f"unsupported operation: {op!r}")
+ 
+         if not isinstance(args, list):
+@@ -245,6 +268,9 @@ def from_graph(graph):
+         if not isinstance(output, str) or output not in known:
+             raise ValueError(f"invalid graph output: {output!r}")
+ 
++    if len(set(raw_outputs)) != len(raw_outputs):
++        raise ValueError("duplicate graph output")
++
+     return {
+         "version": VERSION,
+         "inputs": inputs,
+@@ -258,15 +284,19 @@ def from_graph(graph):
+ # ------------------------------------------------------------
+ 
+ def build(source):
+-    """Parse Mini-AIL DSL into a canonical graph."""
++    """Parse Mini-AIL source text into a validated graph.
++
++    The last statement must be "output a, b, ...". Shape and reference
++    errors are reported by from_graph().
++    """
+ 
+     if not isinstance(source, str):
+         raise TypeError("source must be a string")
+ 
+     inputs = []
+     nodes = []
++    outputs = None
+     known = {}
+-    outputs = []
+ 
+     for line_no, raw in enumerate(source.splitlines(), 1):
+         line = raw.split("#", 1)[0].strip()
+@@ -274,20 +304,47 @@ def build(source):
+         if not line:
+             continue
+ 
+-        decl = _DECL_RE.match(line)
++        def fail(message):
++            raise ValueError(f"line {line_no}: {message}")
++
++        if outputs is not None:
++            fail("no statement may follow output")
++
++        match = _OUTPUT_RE.fullmatch(line)
++
++        if match:
++            outputs = [name.strip() for name in match.group(1).split(",")]
++
++            for name in outputs:
++                if name not in known:
++                    fail(f"undefined output {name}")
++
++            if len(set(outputs)) != len(outputs):
++                fail("duplicate output")
++
++            continue
++
++        decl = _DECL_RE.fullmatch(line)
++        node = None if decl else _NODE_RE.fullmatch(line)
+ 
+         if decl:
+-            kind, name, shape_text = decl.groups()
++            kind, name, dims = decl.groups()
++        elif node:
++            name, op, args_text = node.groups()
++        else:
++            fail(f"cannot parse {line!r}")
+ 
+-            if name in known:
+-                raise ValueError(
+-                    f"line {line_no}: duplicate identifier {name}"
+-                )
++        if name == "output":
++            fail("'output' is a reserved word")
+ 
+-            shape = _shape(
+-                json.loads(shape_text),
+-                f"line {line_no} shape"
+-            )
++        if name in known:
++            fail(f"duplicate identifier {name}")
++
++        if decl:
++            shape = [int(d) for d in dims.split(",")]
++
++            if any(d <= 0 for d in shape):
++                fail("dimensions must be positive integers")
+ 
+             inputs.append({
+                 "id": name,
+@@ -296,61 +353,35 @@ def build(source):
+                 "shape": shape,
+                 "dtype": DTYPE,
+             })
++        else:
++            if op not in SUPPORTED_OPS:
++                fail(f"unsupported operation {op}")
+ 
+-            known[name] = shape
+-            continue
+-
+-        match = _NODE_RE.match(line)
+-
+-        if not match:
+-            raise ValueError(
+-                f"line {line_no}: cannot parse {line!r}"
+-            )
+-
+-        node_id, op, args_text = match.groups()
++            args = [arg.strip() for arg in args_text.split(",")]
+ 
+-        if node_id in known:
+-            raise ValueError(
+-                f"line {line_no}: duplicate identifier {node_id}"
+-            )
++            if not all(_IDENT_RE.fullmatch(arg) for arg in args):
++                fail(f"malformed argument list ({args_text})")
+ 
+-        if op not in SUPPORTED_OPS:
+-            raise ValueError(
+-                f"line {line_no}: unsupported operation {op}"
+-            )
++            if any(arg not in known for arg in args):
++                fail("undefined or forward reference")
+ 
+-        args = [
+-            arg.strip()
+-            for arg in args_text.split(",")
+-            if arg.strip()
+-        ]
++            try:
++                shape = _infer(op, [known[arg] for arg in args])
++            except ValueError as error:
++                fail(str(error))
+ 
+-        if any(arg not in known for arg in args):
+-            raise ValueError(
+-                f"line {line_no}: undefined or forward reference"
+-            )
+-
+-        shape = _infer(
+-            op,
+-            [known[arg] for arg in args]
+-        )
+-
+-        nodes.append({
+-            "id": node_id,
+-            "op": op,
+-            "args": args,
+-            "shape": shape,
+-            "dtype": DTYPE,
+-        })
+-
+-        known[node_id] = shape
+-        outputs = [node_id]
++            nodes.append({
++                "id": name,
++                "op": op,
++                "args": args,
++                "shape": shape,
++                "dtype": DTYPE,
++            })
+ 
+-    if not inputs:
+-        raise ValueError("graph must declare at least one input")
++        known[name] = shape
+ 
+-    if not nodes:
+-        raise ValueError("graph must contain at least one node")
++    if outputs is None:
++        raise ValueError("missing output statement")
+ 
+     return from_graph({
+         "version": VERSION,
+@@ -366,7 +397,11 @@ def to_graph(source):
+ 
+ 
+ def canonical_json(graph, indent=2):
+-    """Return deterministic JSON for a graph."""
++    """Return deterministic JSON for a graph.
++
++    The same graph always gives the same text. This is not a canonical
++    form: renaming a node or reordering independent nodes changes it.
++    """
+ 
+     graph = from_graph(graph)
+ 
+@@ -484,10 +519,34 @@ def _prepare(graph, feeds):
+     return graph, values
+ 
+ 
++def _rmsnorm(x):
++    # Square in float64: large finite float32 values overflow when squared.
++    mean_sq = np.mean(
++        np.square(x, dtype=np.float64),
++        axis=-1,
++        keepdims=True
++    )
++    return (x / np.sqrt(mean_sq + 1e-5)).astype(np.float32)
++
++
++def _silu(x):
++    # exp(-|x|) is at most 1, so it cannot overflow.
++    e = np.exp(-np.abs(x))
++    sigmoid = np.where(x >= 0, 1.0, e) / (1.0 + e)
++    # The limit at -inf is 0; -inf * 0 would give NaN.
++    return np.where(np.isneginf(x), 0.0, x) * sigmoid
++
++
+ def run(graph, feeds):
+-    """Execute a graph using NumPy float32 operations."""
++    """Execute a graph with NumPy and return {output id: float32 array}."""
++
++    return _execute(*_prepare(graph, feeds))
++
++
++def _execute(graph, feeds):
++    """Execute an already validated graph."""
+ 
+-    graph, values = _prepare(graph, feeds)
++    values = dict(feeds)
+ 
+     for node in graph["nodes"]:
+         args = [
+@@ -498,20 +557,13 @@ def run(graph, feeds):
+         op = node["op"]
+ 
+         if op == "rmsnorm":
+-            x = args[0]
+-            mean_sq = np.mean(
+-                np.square(x),
+-                axis=-1,
+-                keepdims=True
+-            )
+-            result = x / np.sqrt(mean_sq + np.float32(1e-5))
++            result = _rmsnorm(args[0])
+ 
+         elif op == "matmul":
+             result = np.matmul(args[0], args[1])
+ 
+         elif op == "silu":
+-            x = args[0]
+-            result = x / (1.0 + np.exp(-x))
++            result = _silu(args[0])
+ 
+         elif op == "multiply":
+             result = args[0] * args[1]
+@@ -527,8 +579,9 @@ def run(graph, feeds):
+             dtype=np.float32
+         )
+ 
++    # An output that is also an input is copied, so callers cannot alias feeds.
+     return {
+-        ident: values[ident]
++        ident: values[ident].copy() if ident in feeds else values[ident]
+         for ident in graph["outputs"]
+     }
+ 
+@@ -545,6 +598,9 @@ def verify(actual, reference, rtol=1e-4, atol=1e-5):
+             raise AssertionError("output keys differ")
+ 
+         for key in actual:
++            if np.shape(actual[key]) != np.shape(reference[key]):
++                raise AssertionError(f"output {key}: shapes differ")
++
+             np.testing.assert_allclose(
+                 actual[key],
+                 reference[key],
+@@ -555,6 +611,9 @@ def verify(actual, reference, rtol=1e-4, atol=1e-5):
+ 
+         return True
+ 
++    if np.shape(actual) != np.shape(reference):
++        raise AssertionError("shapes differ")
++
+     np.testing.assert_allclose(
+         actual,
+         reference,
+@@ -570,20 +629,20 @@ def verify(actual, reference, rtol=1e-4, atol=1e-5):
+ # ------------------------------------------------------------
+ 
+ def time(graph, feeds, n=5):
+-    """Measure end-to-end CPU execution time in seconds."""
++    """Measure CPU execution time in seconds, excluding validation."""
+ 
+     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+         raise ValueError("n must be a positive integer")
+ 
+     graph, feeds = _prepare(graph, feeds)
+ 
+-    run(graph, feeds)  # Warm-up
++    _execute(graph, feeds)  # Warm-up
+ 
+     samples = []
+ 
+     for _ in range(n):
+         start = _time.perf_counter()
+-        run(graph, feeds)
++        _execute(graph, feeds)
+         samples.append(_time.perf_counter() - start)
+ 
+     return {
+@@ -664,6 +723,9 @@ def predict(graph, calib_db):
+ 
+         estimate = None
+ 
++        if isinstance(entry, bool):
++            raise ValueError(f"invalid calibration value for {key}")
++
+         if isinstance(entry, dict):
+             if "median" in entry:
+                 estimate = float(entry["median"])
+@@ -710,69 +772,20 @@ def predict(graph, calib_db):
+ # ------------------------------------------------------------
+ 
+ def _demo():
+-    graph = build(SMALL_FFN)
++    costs = count(build(CANONICAL_FFN))
++    print(f"canonical FFN: {len(costs['nodes'])} nodes")
++    print(f"  total FLOPs:  {costs['total_flops']:,}")
++    print(f"  total bytes:  {costs['total_logical_bytes']:,}")
+ 
++    graph = build(SMALL_FFN)
+     rng = np.random.default_rng(7)
+-
+     feeds = {
+-        "input": rng.standard_normal(
+-            (2, 512), dtype=np.float32
+-        ),
+-        "up": rng.standard_normal(
+-            (512, 1024), dtype=np.float32
+-        ) * 0.02,
+-        "gate": rng.standard_normal(
+-            (512, 1024), dtype=np.float32
+-        ) * 0.02,
+-        "down": rng.standard_normal(
+-            (1024, 512), dtype=np.float32
+-        ) * 0.02,
++        item["id"]: rng.standard_normal(item["shape"], dtype=np.float32) * 0.02
++        for item in graph["inputs"]
+     }
+-
+-    print("Canonical graph:")
+-    print(canonical_json(graph))
+-
+-    print("\nAnalytical costs:")
+-    print(json.dumps(count(graph), indent=2))
+-
+-    print("\nExecution output shapes:")
+-    print({
+-        key: value.shape
+-        for key, value in run(graph, feeds).items()
+-    })
+-
+-    print("\nCPU timing:")
+-    print(json.dumps(time(graph, feeds, n=3), indent=2))
++    out = run(graph, feeds)["n6"]
++    print(f"executed small FFN: out {out.shape}, finite={np.isfinite(out).all()}")
+ 
+ 
+ if __name__ == "__main__":
+     _demo()
+-```
+-
+-## Quick test after saving
+-
+-From the repository directory, run:
+-
+-```bash
+-pip install numpy
+-python mini_ail.py
+-```
+-
+-You should see the canonical graph, analytical cost report, execution output shape, and CPU timing.
+-
+-To check the larger graph's analytical totals:
+-
+-```bash
+-python -c "import mini_ail; print(mini_ail.count(mini_ail.build(mini_ail.CANONICAL_FFN)))"
+-```
+-
+-Expected totals:
+-
+-| Metric | Expected |
+-|---|---:|
+-| FLOPs | 11,275,763,712 |
+-| Logical bytes | 2,828,009,472 |
+-
+-**Important limitations:** This is a NumPy reference implementation. The cost model uses analytical conventions, and `predict()` sums per-node calibration measurements; neither should be presented as validated GPU performance.
+-
+-Once you've saved it, the next step is to add the automated tests and README before treating the repository as a release.
+\ No newline at end of file
+diff --git a/requirements.txt b/requirements.txt
+new file mode 100644
+index 0000000..24ce15a
+--- /dev/null
++++ b/requirements.txt
+@@ -0,0 +1 @@
++numpy
+diff --git a/test_mini_ail.py b/test_mini_ail.py
+new file mode 100644
+index 0000000..6277062
+--- /dev/null
++++ b/test_mini_ail.py
+@@ -0,0 +1,165 @@
++import json
++import math
++import pathlib
++import subprocess
++import sys
++import unittest
++
++import numpy as np
++
++import mini_ail as ail
++
++HERE = pathlib.Path(__file__).resolve().parent
++HEADER = "input x = [2, 4]\nparam w = [4, 4]\n"
++
++
++def reference_ffn(x, up, gate, down):
++    """The FFN written directly in float64, without any mini_ail code."""
++    x, up, gate, down = (np.asarray(a, np.float64) for a in (x, up, gate, down))
++    n0 = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5)
++    z = n0 @ gate
++    return x + ((n0 @ up) * (z / (1.0 + np.exp(-z)))) @ down
++
++
++def small_feeds(seed=7):
++    rng = np.random.default_rng(seed)
++    return {
++        item["id"]: rng.standard_normal(item["shape"], dtype=np.float32) * 0.02
++        for item in ail.build(ail.SMALL_FFN)["inputs"]
++    }
++
++
++class Costs(unittest.TestCase):
++    def test_canonical_totals(self):
++        costs = ail.count(ail.build(ail.CANONICAL_FFN))
++        self.assertEqual(len(costs["nodes"]), 7)
++        self.assertEqual(costs["total_flops"], 11_275_763_712)
++        self.assertEqual(costs["total_logical_bytes"], 2_828_009_472)
++
++    def test_matmul_formula(self):
++        graph = ail.build("input a = [2, 3]\nparam b = [3, 5]\n"
++                          "y = matmul(a, b)\noutput y")
++        costs = ail.count(graph)
++        self.assertEqual(costs["total_flops"], 2 * 2 * 3 * 5)
++        self.assertEqual(costs["total_logical_bytes"], 4 * (6 + 15 + 10))
++
++
++class Execution(unittest.TestCase):
++    def test_ffn_matches_independent_reference(self):
++        feeds = small_feeds()
++        out = ail.run(ail.build(ail.SMALL_FFN), feeds)["n6"]
++        ref = reference_ffn(feeds["input"], feeds["up"],
++                            feeds["gate"], feeds["down"])
++        self.assertEqual(out.dtype, np.float32)
++        np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-6)
++
++    def test_multiple_outputs_and_no_aliasing(self):
++        graph = ail.build(HEADER + "y = matmul(x, w)\nz = silu(x)\noutput y, x")
++        feeds = {"x": np.ones((2, 4), np.float32),
++                 "w": np.eye(4, dtype=np.float32)}
++        out = ail.run(graph, feeds)
++        self.assertEqual(list(out), ["y", "x"])
++        out["x"][0, 0] = 5
++        self.assertEqual(feeds["x"][0, 0], 1)
++
++    def test_rmsnorm_large_values(self):
++        graph = ail.build("input x = [1, 2]\ny = rmsnorm(x)\noutput y")
++        out = ail.run(graph, {"x": [[1e20, 1e20]]})["y"]
++        np.testing.assert_allclose(out, [[1.0, 1.0]], rtol=1e-6)
++
++    def test_silu_extremes(self):
++        graph = ail.build("input x = [1, 5]\ny = silu(x)\noutput y")
++        x = [[-np.inf, -200.0, 0.0, 200.0, np.inf]]
++        with np.errstate(over="raise", invalid="raise"):
++            out = ail.run(graph, {"x": x})["y"]
++        np.testing.assert_array_equal(out, [[0.0, 0.0, 0.0, 200.0, np.inf]])
++
++    def test_bad_feeds(self):
++        graph = ail.build(HEADER + "y = matmul(x, w)\noutput y")
++        x, w = np.ones((2, 4)), np.ones((4, 4))
++        for feeds in ({"x": x}, {"x": x, "w": w, "extra": w},
++                      {"x": w, "w": w}):
++            with self.assertRaises(ValueError):
++                ail.run(graph, feeds)
++
++
++class Parser(unittest.TestCase):
++    def test_rejected_sources(self):
++        cases = {
++            "empty argument": "y = matmul(x,,w)\noutput y",
++            "trailing comma": "y = matmul(x, w,)\noutput y",
++            "arity": "y = matmul(x)\noutput y",
++            "unknown op": "y = relu(x)\noutput y",
++            "forward reference": "y = silu(q)\nq = silu(x)\noutput y",
++            "duplicate": "x = silu(x)\noutput x",
++            "reserved word": "output = silu(x)\noutput x",
++            "missing output": "y = silu(x)",
++            "undefined output": "y = silu(x)\noutput q",
++            "duplicate output": "y = silu(x)\noutput y, y",
++            "after output": "y = silu(x)\noutput y\nz = silu(x)",
++            "shape mismatch": "y = add(x, w)\noutput y",
++            "zero dimension": "input q = [0, 4]\ny = silu(q)\noutput y",
++            "bad shape": "input q = [4,,4]\ny = silu(q)\noutput y",
++        }
++        for label, body in cases.items():
++            with self.subTest(label), self.assertRaises(ValueError):
++                ail.build(HEADER + body)
++
++
++class Serialization(unittest.TestCase):
++    def setUp(self):
++        self.graph = ail.build(ail.SMALL_FFN)
++
++    def test_round_trip_is_deterministic(self):
++        text = ail.canonical_json(self.graph)
++        self.assertEqual(ail.canonical_json(json.loads(text)), text)
++
++    def test_unknown_fields_rejected(self):
++        for target in ("graph", "inputs", "nodes"):
++            graph = json.loads(ail.canonical_json(self.graph))
++            item = graph if target == "graph" else graph[target][0]
++            item["effects"] = []
++            with self.subTest(target), self.assertRaises(ValueError):
++                ail.from_graph(graph)
++
++    def test_wrong_declared_shape_rejected(self):
++        graph = json.loads(ail.canonical_json(self.graph))
++        graph["nodes"][0]["shape"] = [1, 1]
++        with self.assertRaises(ValueError):
++            ail.from_graph(graph)
++
++
++class Tools(unittest.TestCase):
++    def test_verify(self):
++        self.assertTrue(ail.verify(np.ones(3), np.ones(3)))
++        for other in (np.zeros(3), np.ones((2, 3))):
++            with self.assertRaises(AssertionError):
++                ail.verify(np.ones(3), other)
++
++    def test_time(self):
++        result = ail.time(ail.build(ail.SMALL_FFN), small_feeds(), n=2)
++        self.assertEqual(len(result["samples"]), 2)
++
++    def test_predict(self):
++        graph = ail.build(ail.SMALL_FFN)
++        empty = ail.predict(graph, {})
++        self.assertIsNone(empty["total_seconds"])
++        db = {key: 0.5 for key in empty["missing_keys"]}
++        total = ail.predict(graph, db)["total_seconds"]
++        self.assertTrue(math.isclose(total, 0.5 * 7))
++        for bad in (-1.0, float("nan"), True):
++            with self.assertRaises(ValueError):
++                ail.predict(graph, {key: bad for key in db})
++
++
++class Readme(unittest.TestCase):
++    def test_demo_output_matches_readme(self):
++        out = subprocess.run(
++            [sys.executable, str(HERE / "mini_ail.py")],
++            capture_output=True, text=True, check=True,
++        ).stdout.strip()
++        self.assertIn(out, (HERE / "README.md").read_text(encoding="utf-8"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
+
+From bb326a043addfbbc4a76466d2e85a56919d8e994 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:05:14 +0000
+Subject: [PATCH 2/4] Add peak-memory planning, release at last use and
+ budgeted chunking
+
+- plan() reports peak activation bytes; run() accepts a budget
+- Values are released after their last use
+- Kernels have declared workspace, checked against tracemalloc
+- The gated feed-forward pattern is chunked when the direct schedule does not fit
+- Budgets exclude inputs, parameters, object overhead and BLAS buffers
+---
+ README.md        |  57 ++++++--
+ mini_ail.py      | 339 +++++++++++++++++++++++++++++++++++++++++------
+ test_mini_ail.py | 131 ++++++++++++++++++
+ 3 files changed, 477 insertions(+), 50 deletions(-)
+
+diff --git a/README.md b/README.md
+index b011e6c..0c40cde 100644
+--- a/README.md
++++ b/README.md
+@@ -1,11 +1,11 @@
+ # Mini-AIL v0.1
+ 
+ A small proof of concept for a cost-aware tensor representation. One program
+-text drives shape checking, FLOP and traffic counting, JSON serialization and
+-NumPy execution.
++text drives shape checking, FLOP and traffic counting, JSON serialization,
++peak-memory planning and NumPy execution.
+ 
+-It is not a compiler, and it does not yet enforce or even compute memory
+-budgets.
++It is not a compiler. Memory budgets cover activation arrays only, and only one
++rewrite is available to meet them.
+ 
+ ## Run
+ 
+@@ -24,6 +24,8 @@ canonical FFN: 7 nodes
+   total FLOPs:  11,275,763,712
+   total bytes:  2,828,009,472
+ executed small FFN: out (2, 512), finite=True
++canonical activation peak: 3,670,016
++  under 1 MiB: 1,048,512 (chunk 2,730)
+ ```
+ 
+ ## Language
+@@ -65,17 +67,56 @@ neither DRAM traffic nor memory footprint. All tensors are float32.
+ | `from_graph(graph)` | validate a graph; unknown fields are errors |
+ | `canonical_json(graph)` | deterministic JSON |
+ | `count(graph)` | FLOPs and logical bytes |
+-| `run(graph, feeds)` | execute with NumPy |
++| `plan(graph, budget=None)` | choose a schedule and give its peak activation bytes |
++| `run(graph, feeds, budget=None)` | execute with NumPy |
+ | `verify(actual, reference)` | compare shapes and values within a tolerance |
+ | `time(graph, feeds)` | measure on this machine |
+ | `predict(graph, calib_db)` | sum your own per-node timings; an estimate only |
+ 
++## Memory budgets
++
++```python
++graph = build(CANONICAL_FFN)
++plan(graph)["peak_activation_bytes"]          # 3,670,016
++plan(graph, budget=2**20)["chunk"]            # 2730
++run(graph, feeds, budget=2**20)               # raises BudgetError if impossible
++```
++
++**What is counted.** Array data allocated during execution: intermediate
++values, kernel workspace and outputs. Values are released after their last use.
++Inputs, parameters, Python object overhead and BLAS internal buffers are **not**
++counted, so this is not a bound on process memory.
++
++**Workspace per operation.** `silu` uses 4N bytes, `rmsnorm` one float64 row,
++the others none.
++
++**Rewrite.** If the direct schedule is too large, this pattern is computed over
++column blocks of U and G, provided its intermediates are used nowhere else:
++
++```text
++matmul(multiply(matmul(a, U), silu(matmul(a, G))), D)
++```
++
++The rewrite is an identity over the real numbers. In float32 the results are
++close but generally not bitwise equal. A `BudgetError` means these two schedule
++families do not fit, not that no schedule could.
++
++**Evidence.** The tests compare planned peaks with `tracemalloc` on random
++graphs: traced memory is never below the plan, and exceeds it by at most
++4096 + 512 × (number of steps) bytes. That is a test on CPython and NumPy, not
++a proof.
++
++One manual measurement (Linux, one core, H=1024, B=8, I=65536 and 131072)
++showed resident memory rising about 1–1.5 MB more than the plan, the same for
++both values of I.
++
+ ## Known limits
+ 
+ - `canonical_json` is deterministic but not canonical: renaming a node or
+   reordering independent nodes changes the text.
+-- `run` keeps every intermediate value until it returns.
+-- Peak memory is not computed.
++- Node order is not optimized to reduce memory.
++- `rmsnorm` loops over rows in Python, which is slow for many short rows.
++- `time` and `predict` describe the direct schedule, not a chunked one.
+ - Non-finite values are not rejected; `matmul` can overflow float32.
+ - Elementwise operations accept any equal shapes; `matmul` is rank 2 only.
+-- CPU only. No GPU backend, no fusion or other optimization.
++- CPU only. No GPU backend; no other fusion or optimization.
+diff --git a/mini_ail.py b/mini_ail.py
+index 38ee8de..a37d695 100644
+--- a/mini_ail.py
++++ b/mini_ail.py
+@@ -506,7 +506,8 @@ def _prepare(graph, feeds):
+     values = {}
+ 
+     for ident, spec in expected.items():
+-        arr = np.asarray(feeds[ident], dtype=np.float32)
++        # Contiguous, aligned feeds let the kernels run without hidden copies.
++        arr = np.require(feeds[ident], dtype=np.float32, requirements=["C", "A"])
+ 
+         if list(arr.shape) != spec["shape"]:
+             raise ValueError(
+@@ -519,65 +520,313 @@ def _prepare(graph, feeds):
+     return graph, values
+ 
+ 
++# Each kernel allocates its output (4 bytes per element) and at most the
++# workspace returned by _workspace(). Peak-memory figures rest on this, and
++# test_mini_ail.py checks it against traced allocations.
++
+ def _rmsnorm(x):
+-    # Square in float64: large finite float32 values overflow when squared.
+-    mean_sq = np.mean(
+-        np.square(x, dtype=np.float64),
+-        axis=-1,
+-        keepdims=True
+-    )
+-    return (x / np.sqrt(mean_sq + 1e-5)).astype(np.float32)
++    out = np.empty(x.shape, np.float32)
++    # One float64 row: large finite float32 values overflow when squared.
++    row = np.empty(x.shape[-1], np.float64)
+ 
++    width = x.shape[-1]
+ 
+-def _silu(x):
+-    # exp(-|x|) is at most 1, so it cannot overflow.
+-    e = np.exp(-np.abs(x))
+-    sigmoid = np.where(x >= 0, 1.0, e) / (1.0 + e)
+-    # The limit at -inf is 0; -inf * 0 would give NaN.
+-    return np.where(np.isneginf(x), 0.0, x) * sigmoid
++    for source, target in zip(x.reshape(-1, width), out.reshape(-1, width)):
++        row[:] = source
++        np.square(row, out=row)
++        np.divide(source, math.sqrt(row.mean() + 1e-5), out=target)
+ 
++    return out
+ 
+-def run(graph, feeds):
+-    """Execute a graph with NumPy and return {output id: float32 array}."""
+ 
+-    return _execute(*_prepare(graph, feeds))
++def _silu(x, out, work):
++    """Write x * sigmoid(x) into out. out may be x itself; work may not."""
++    # x * sigmoid(x) = x * exp(min(x, 0)) / (1 + exp(-|x|)), with no overflow.
++    # Clipping at -200 changes no float32 result and avoids -inf * 0.
++    np.maximum(x, -200.0, out=work)
++    np.minimum(work, 0.0, out=out)
++    np.exp(out, out=out)
++    np.multiply(out, work, out=out)
++    np.abs(work, out=work)
++    np.negative(work, out=work)
++    np.exp(work, out=work)
++    np.add(work, 1.0, out=work)
++    np.divide(out, work, out=out)
++    return out
+ 
+ 
+-def _execute(graph, feeds):
+-    """Execute an already validated graph."""
++def _workspace(node):
++    if node["op"] == "rmsnorm":
++        return 8 * node["shape"][-1]
++
++    if node["op"] == "silu":
++        return 4 * _numel(node["shape"])
++
++    return 0
++
++
++def _kernel(node, args):
++    op = node["op"]
++
++    if op == "rmsnorm":
++        return _rmsnorm(args[0])
++
++    out = np.empty(node["shape"], np.float32)
++
++    if op == "silu":
++        return _silu(args[0], out, np.empty(node["shape"], np.float32))
++
++    ufunc = {"matmul": np.matmul, "multiply": np.multiply, "add": np.add}[op]
++    return ufunc(args[0], args[1], out=out)
++
++
++def _fused_kernel(step, u, g, d, a):
++    """(a@u * silu(a@g)) @ d, computed over column blocks of u and g."""
++    m, _ = a.shape
++    k, n = d.shape
++    out = np.zeros((m, n), np.float32)
++    term = np.empty((m, n), np.float32)
++
++    for start in range(0, k, step["chunk"]):
++        stop = min(start + step["chunk"], k)
++        shape = (m, stop - start)
++        left = np.matmul(a, u[:, start:stop], out=np.empty(shape, np.float32))
++        gate = np.matmul(a, g[:, start:stop], out=np.empty(shape, np.float32))
++        _silu(gate, gate, np.empty(shape, np.float32))
++        np.multiply(left, gate, out=left)
++        np.matmul(left, d[start:stop], out=term)
++        np.add(out, term, out=out)
++        del left, gate
++
++    return out
++
++
++# ------------------------------------------------------------
++# Schedules, peak memory and budgets
++# ------------------------------------------------------------
++
++class BudgetError(ValueError):
++    """No available schedule fits the activation budget."""
+ 
+-    values = dict(feeds)
++
++def _match_gated(node, by_id, uses, outputs):
++    """Match y = matmul(multiply(matmul(a, u), silu(matmul(a, g))), d)."""
++
++    def private(ident, op):
++        found = by_id.get(ident)
++        if found and found["op"] == op and uses[ident] == 1 and ident not in outputs:
++            return found
++        return None
++
++    if node["op"] != "matmul":
++        return None
++
++    product = private(node["args"][0], "multiply")
++
++    if not product:
++        return None
++
++    for left_id, silu_id in (product["args"], product["args"][::-1]):
++        left = private(left_id, "matmul")
++        silu = private(silu_id, "silu")
++        gate = private(silu["args"][0], "matmul") if silu else None
++
++        if left and gate and left["args"][0] == gate["args"][0]:
++            return {
++                "members": [left["id"], gate["id"], silu["id"], product["id"]],
++                "args": [left["args"][1], gate["args"][1], node["args"][1],
++                         left["args"][0]],
++            }
++
++    return None
++
++
++def _steps(graph, chunk=None):
++    """The execution steps of a graph; chunk=None means no fusion."""
++
++    by_id = {node["id"]: node for node in graph["nodes"]}
++    uses = {}
+ 
+     for node in graph["nodes"]:
+-        args = [
+-            values[arg]
+-            for arg in node["args"]
+-        ]
++        for arg in node["args"]:
++            uses[arg] = uses.get(arg, 0) + 1
+ 
+-        op = node["op"]
++    fused = {}
+ 
+-        if op == "rmsnorm":
+-            result = _rmsnorm(args[0])
++    if chunk is not None:
++        for node in graph["nodes"]:
++            match = _match_gated(node, by_id, uses, set(graph["outputs"]))
+ 
+-        elif op == "matmul":
+-            result = np.matmul(args[0], args[1])
++            if match:
++                fused[node["id"]] = match
+ 
+-        elif op == "silu":
+-            result = _silu(args[0])
++    skipped = {m for match in fused.values() for m in match["members"]}
++    steps = []
+ 
+-        elif op == "multiply":
+-            result = args[0] * args[1]
++    for node in graph["nodes"]:
++        ident = node["id"]
+ 
+-        elif op == "add":
+-            result = args[0] + args[1]
++        if ident in skipped:
++            continue
+ 
++        out_bytes = 4 * _numel(node["shape"])
++
++        if ident in fused:
++            inner = by_id[fused[ident]["members"][0]]
++            m = node["shape"][0]
++            k = inner["shape"][1]
++            width = min(chunk, k)
++            steps.append({
++                "id": ident,
++                "kind": "gated_matmul",
++                "args": fused[ident]["args"],
++                "chunk": width,
++                "out_bytes": out_bytes,
++                # left, gate and silu workspace, plus one partial product
++                "workspace_bytes": 12 * m * width + out_bytes,
++            })
+         else:
+-            raise ValueError(f"unsupported operation: {op}")
++            steps.append({
++                "id": ident,
++                "kind": node["op"],
++                "args": node["args"],
++                "node": node,
++                "out_bytes": out_bytes,
++                "workspace_bytes": _workspace(node),
++            })
+ 
+-        values[node["id"]] = np.asarray(
+-            result,
+-            dtype=np.float32
+-        )
++    return steps
++
++
++def _releases(steps, outputs):
++    """For each step, the computed values that are dead once it has run."""
++
++    last = {}
++
++    for index, step in enumerate(steps):
++        last[step["id"]] = index
++
++        for arg in step["args"]:
++            if arg in last:
++                last[arg] = index
++
++    release = [[] for _ in steps]
++
++    for ident, index in last.items():
++        if ident not in outputs:
++            release[index].append(ident)
++
++    return release
++
++
++def _account(graph, steps):
++    """Peak bytes of array data allocated while executing the steps."""
++
++    release = _releases(steps, set(graph["outputs"]))
++    size = {}
++    live = 0
++    peak = 0
++
++    for step, dead in zip(steps, release):
++        size[step["id"]] = step["out_bytes"]
++        peak = max(peak, live + step["out_bytes"] + step["workspace_bytes"])
++        live += step["out_bytes"]
++        live -= sum(size[ident] for ident in dead)
++
++    # Outputs that are also feeds are copied before returning.
++    shapes = {item["id"]: item["shape"] for item in graph["inputs"]}
++    copies = sum(4 * _numel(shapes[o]) for o in graph["outputs"] if o in shapes)
++    return max(peak, live + copies)
++
++
++def plan(graph, budget=None):
++    """Choose a schedule whose activation peak is at most budget bytes.
++
++    "Activations" are arrays allocated during execution, outputs included.
++    Inputs, parameters, Python object overhead and BLAS internal buffers are
++    not counted. The unfused schedule is used if it fits. Otherwise the gated
++    feed-forward pattern is chunked with the widest chunk that fits. This is
++    not a search over all schedules: BudgetError does not show that no
++    schedule exists.
++    """
++
++    graph = from_graph(graph)
++    steps = _steps(graph)
++    peak = _account(graph, steps)
++    chunk = None
++
++    if budget is not None:
++        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
++            raise ValueError("budget must be a non-negative integer (bytes)")
++
++        if peak > budget:
++            widest = max(max(node["shape"]) for node in graph["nodes"])
++            widest = max(
++                [widest] + [d for item in graph["inputs"] for d in item["shape"]]
++            )
++            low, high, chunk = 1, widest, None
++
++            # The fused peak never decreases as the chunk widens.
++            while low <= high:
++                middle = (low + high) // 2
++
++                if _account(graph, _steps(graph, middle)) <= budget:
++                    chunk, low = middle, middle + 1
++                else:
++                    high = middle - 1
++
++            if chunk is None:
++                smallest = min(peak, _account(graph, _steps(graph, 1)))
++                raise BudgetError(
++                    f"budget {budget} bytes; smallest peak available here "
++                    f"is {smallest} bytes"
++                )
++
++            steps = _steps(graph, chunk)
++            peak = _account(graph, steps)
++
++    fused = [step["id"] for step in steps if step["kind"] == "gated_matmul"]
++
++    return {
++        "peak_activation_bytes": peak,
++        "chunk": chunk,
++        "fused": fused,
++        "steps": steps,
++    }
++
++
++# ------------------------------------------------------------
++# Execution
++# ------------------------------------------------------------
++
++def run(graph, feeds, budget=None):
++    """Execute a graph with NumPy and return {output id: float32 array}.
++
++    With a budget (bytes), raise BudgetError before computing anything if
++    plan() cannot meet it.
++    """
++
++    graph, feeds = _prepare(graph, feeds)
++    return _execute(graph, feeds, plan(graph, budget)["steps"])
++
++
++def _execute(graph, feeds, steps):
++    """Execute planned steps, releasing each value after its last use."""
++
++    values = dict(feeds)
++
++    for step, dead in zip(steps, _releases(steps, set(graph["outputs"]))):
++        args = [values[arg] for arg in step["args"]]
++
++        if step["kind"] == "gated_matmul":
++            values[step["id"]] = _fused_kernel(step, *args)
++        else:
++            values[step["id"]] = _kernel(step["node"], args)
++
++        args = None
++
++        for ident in dead:
++            del values[ident]
+ 
+     # An output that is also an input is copied, so callers cannot alias feeds.
+     return {
+@@ -636,13 +885,14 @@ def time(graph, feeds, n=5):
+ 
+     graph, feeds = _prepare(graph, feeds)
+ 
+-    _execute(graph, feeds)  # Warm-up
++    steps = plan(graph)["steps"]
++    _execute(graph, feeds, steps)  # Warm-up
+ 
+     samples = []
+ 
+     for _ in range(n):
+         start = _time.perf_counter()
+-        _execute(graph, feeds)
++        _execute(graph, feeds, steps)
+         samples.append(_time.perf_counter() - start)
+ 
+     return {
+@@ -786,6 +1036,11 @@ def _demo():
+     out = run(graph, feeds)["n6"]
+     print(f"executed small FFN: out {out.shape}, finite={np.isfinite(out).all()}")
+ 
++    canonical = build(CANONICAL_FFN)
++    print(f"canonical activation peak: {plan(canonical)['peak_activation_bytes']:,}")
++    tight = plan(canonical, budget=1024 * 1024)
++    print(f"  under 1 MiB: {tight['peak_activation_bytes']:,} (chunk {tight['chunk']:,})")
++
+ 
+ if __name__ == "__main__":
+     _demo()
+diff --git a/test_mini_ail.py b/test_mini_ail.py
+index 6277062..ac812e1 100644
+--- a/test_mini_ail.py
++++ b/test_mini_ail.py
+@@ -1,8 +1,10 @@
+ import json
+ import math
+ import pathlib
++import random
+ import subprocess
+ import sys
++import tracemalloc
+ import unittest
+ 
+ import numpy as np
+@@ -129,6 +131,135 @@ class Serialization(unittest.TestCase):
+             ail.from_graph(graph)
+ 
+ 
++def random_case(seed):
++    """A random graph, mixing single operations and gated feed-forward blocks."""
++    r = random.Random(seed)
++    g = np.random.default_rng(seed)
++
++    def dim():
++        return r.choice([1, 2, 3, 17, 64, 200])
++
++    m, h, k = dim(), dim(), r.choice([1, 5, 64, 300, 1024])
++    src = [f"input x = [{m}, {h}]", f"param u = [{h}, {k}]",
++           f"param g = [{h}, {k}]", f"param d = [{k}, {h}]",
++           f"param w = [{h}, {h}]"]
++    pool = ["x"]
++
++    for i in range(r.randint(1, 6)):
++        op = r.choice(["rmsnorm", "silu", "add", "multiply", "matmul",
++                       "ffn", "ffn"])
++        a = r.choice(pool)
++
++        if op == "ffn":
++            pair = r.choice([f"p{i}, s{i}", f"s{i}, p{i}"])
++            src += [f"p{i} = matmul({a}, u)", f"q{i} = matmul({a}, g)",
++                    f"s{i} = silu(q{i})", f"r{i} = multiply({pair})",
++                    f"v{i} = matmul(r{i}, d)"]
++        else:
++            args = {"rmsnorm": [a], "silu": [a], "matmul": [a, "w"]}.get(op)
++            args = args or [a, r.choice(pool)]
++            src.append(f"v{i} = {op}({', '.join(args)})")
++
++        pool.append(f"v{i}")
++
++    extra = [r.choice(pool) for _ in range(r.randint(0, 2))]
++    src.append("output " + ", ".join(dict.fromkeys([pool[-1]] + extra)))
++    graph = ail.build("\n".join(src))
++    feeds = {}
++
++    for item in graph["inputs"]:
++        value = g.standard_normal(item["shape"], dtype=np.float32)
++
++        if item["kind"] == "param":
++            value *= np.float32(0.3 / math.sqrt(item["shape"][0]))
++
++        feeds[item["id"]] = value
++
++    return graph, feeds
++
++
++def traced_run(graph, feeds, steps):
++    ail._execute(graph, feeds, steps)  # warm-up
++    tracemalloc.start()
++    try:
++        out = ail._execute(graph, feeds, steps)
++        return out, tracemalloc.get_traced_memory()[1]
++    finally:
++        tracemalloc.stop()
++
++
++class Memory(unittest.TestCase):
++    def test_canonical_peaks(self):
++        graph = ail.build(ail.CANONICAL_FFN)
++        # n1, n2, n3 (917,504 bytes each) plus the silu workspace
++        self.assertEqual(ail.plan(graph)["peak_activation_bytes"], 4 * 917_504)
++        tight = ail.plan(graph, budget=2 ** 20)
++        self.assertEqual(tight["chunk"], 2730)
++        self.assertEqual(tight["peak_activation_bytes"],
++                         3 * 262_144 + 12 * 8 * 2730)
++        wider = 3 * 262_144 + 12 * 8 * 2731
++        self.assertGreater(wider, 2 ** 20)
++
++    def test_traced_memory_matches_plan(self):
++        for seed in range(120):
++            graph, feeds = random_case(seed)
++            full = ail.plan(graph)
++            reference, _ = traced_run(graph, feeds, full["steps"])
++
++            for fraction in (1.0, 0.5, 0.1):
++                budget = int(full["peak_activation_bytes"] * fraction)
++
++                try:
++                    chosen = ail.plan(graph, budget)
++                except ail.BudgetError:
++                    continue
++
++                with self.subTest(seed=seed, fraction=fraction):
++                    planned = chosen["peak_activation_bytes"]
++                    self.assertLessEqual(planned, budget)
++                    out, traced = traced_run(graph, feeds, chosen["steps"])
++                    # Array data is all there; the rest is object overhead.
++                    self.assertGreaterEqual(traced, planned)
++                    self.assertLessEqual(
++                        traced, planned + 4096 + 512 * len(chosen["steps"]))
++
++                    for key, value in reference.items():
++                        scale = max(1e-3, float(np.abs(value).max()))
++                        np.testing.assert_allclose(
++                            out[key], value, rtol=0, atol=1e-4 * scale)
++
++    def test_budgeted_run_matches_independent_reference(self):
++        graph = ail.build(ail.SMALL_FFN)
++        feeds = small_feeds()
++        budget = 20_000
++        self.assertEqual(ail.plan(graph, budget)["fused"], ["n5"])
++        out = ail.run(graph, feeds, budget=budget)["n6"]
++        ref = reference_ffn(feeds["input"], feeds["up"],
++                            feeds["gate"], feeds["down"])
++        np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-6)
++
++    def test_infeasible_and_invalid_budgets(self):
++        graph = ail.build(ail.SMALL_FFN)
++
++        with self.assertRaises(ail.BudgetError):
++            ail.run(graph, small_feeds(), budget=1000)
++
++        for bad in (-1, 1.5, True):
++            with self.assertRaises(ValueError):
++                ail.plan(graph, bad)
++
++    def test_visible_intermediate_is_not_fused(self):
++        source = ail.SMALL_FFN.replace("output n6", "output n6, n2")
++        with self.assertRaises(ail.BudgetError):
++            ail.plan(ail.build(source), budget=20_000)
++
++    def test_non_contiguous_feeds(self):
++        graph = ail.build(HEADER + "y = matmul(x, w)\noutput y")
++        x = np.arange(16, dtype=np.float32).reshape(4, 4)[::2]
++        w = np.asfortranarray(np.arange(16, dtype=np.float32).reshape(4, 4))
++        np.testing.assert_allclose(ail.run(graph, {"x": x, "w": w})["y"], x @ w)
++
++
+ class Tools(unittest.TestCase):
+     def test_verify(self):
+         self.assertTrue(ail.verify(np.ones(3), np.ones(3)))
+-- 
+2.43.0
+
+
+From ca7a9fb1a1df6732e68422f4166bc50fcaf789bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:12:04 +0000
+Subject: [PATCH 3/4] Add dropout with effect ordering, reordering under a
+ budget, and a benchmark
+
+- dropout draws from one seeded stream; effectful steps keep source order
+- check_order rejects illegal schedules
+- Under a budget, legal node orders are searched before chunking
+- bench.py compares direct and budgeted schedules and saves JSON reports
+---
+ README.md        |  42 ++++++++--
+ bench.py         | 136 +++++++++++++++++++++++++++++++
+ mini_ail.py      | 208 +++++++++++++++++++++++++++++++++++++++++------
+ test_mini_ail.py | 110 ++++++++++++++++++++++++-
+ 4 files changed, 461 insertions(+), 35 deletions(-)
+ create mode 100644 bench.py
+
+diff --git a/README.md b/README.md
+index 0c40cde..760f948 100644
+--- a/README.md
++++ b/README.md
+@@ -4,8 +4,8 @@ A small proof of concept for a cost-aware tensor representation. One program
+ text drives shape checking, FLOP and traffic counting, JSON serialization,
+ peak-memory planning and NumPy execution.
+ 
+-It is not a compiler. Memory budgets cover activation arrays only, and only one
+-rewrite is available to meet them.
++It is not a compiler. Memory budgets cover activation arrays only. To meet them
++it can reorder operations and apply one rewrite.
+ 
+ ## Run
+ 
+@@ -25,6 +25,7 @@ canonical FFN: 7 nodes
+   total bytes:  2,828,009,472
+ executed small FFN: out (2, 512), finite=True
+ canonical activation peak: 3,670,016
++  reordered:  3,014,656 (no chunking)
+   under 1 MiB: 1,048,512 (chunk 2,730)
+ ```
+ 
+@@ -52,6 +53,7 @@ use. `output` is required, comes last and may list several names.
+ |---|---|---:|---:|
+ | `rmsnorm(x)` | same as `x` | 4N | 8N |
+ | `silu(x)` | same as `x` | 4N | 8N |
++| `dropout(x)` | same as `x` | 2N | 8N |
+ | `add(a, b)`, `multiply(a, b)` | equal shapes | N | 12N |
+ | `matmul(a, b)` | (m,k), (k,n) → (m,n) | 2mkn | 4(mk + kn + mn) |
+ 
+@@ -68,7 +70,8 @@ neither DRAM traffic nor memory footprint. All tensors are float32.
+ | `canonical_json(graph)` | deterministic JSON |
+ | `count(graph)` | FLOPs and logical bytes |
+ | `plan(graph, budget=None)` | choose a schedule and give its peak activation bytes |
+-| `run(graph, feeds, budget=None)` | execute with NumPy |
++| `run(graph, feeds, budget=None, seed=None)` | execute with NumPy |
++| `check_order(steps, order)` | reject an illegal reordering |
+ | `verify(actual, reference)` | compare shapes and values within a tolerance |
+ | `time(graph, feeds)` | measure on this machine |
+ | `predict(graph, calib_db)` | sum your own per-node timings; an estimate only |
+@@ -87,6 +90,11 @@ values, kernel workspace and outputs. Values are released after their last use.
+ Inputs, parameters, Python object overhead and BLAS internal buffers are **not**
+ counted, so this is not a bound on process memory.
+ 
++**Order.** If source order is too large, all legal orders are searched for the
++least peak. The search stops at 4,096 states and then keeps source order. On the
++canonical block it computes the gate branch first. Reordering does not change
++which kernels run or on what values.
++
+ **Workspace per operation.** `silu` uses 4N bytes, `rmsnorm` one float64 row,
+ the others none.
+ 
+@@ -98,8 +106,8 @@ matmul(multiply(matmul(a, U), silu(matmul(a, G))), D)
+ ```
+ 
+ The rewrite is an identity over the real numbers. In float32 the results are
+-close but generally not bitwise equal. A `BudgetError` means these two schedule
+-families do not fit, not that no schedule could.
++close but generally not bitwise equal. A `BudgetError` means the schedules tried
++do not fit, not that no schedule could.
+ 
+ **Evidence.** The tests compare planned peaks with `tracemalloc` on random
+ graphs: traced memory is never below the plan, and exceeds it by at most
+@@ -110,13 +118,35 @@ One manual measurement (Linux, one core, H=1024, B=8, I=65536 and 131072)
+ showed resident memory rising about 1–1.5 MB more than the plan, the same for
+ both values of I.
+ 
++## Effects
++
++`dropout(x)` keeps each element with probability 1/2 and doubles the kept ones.
++It is the only operation with an effect: it draws from a random stream shared by
++the whole execution, so `run` requires `seed=`.
++
++A legal schedule runs every step once, after its inputs, and keeps random steps
++in source order. `check_order` enforces this; a test shows that swapping two
++dropouts is rejected and would change the result. Dropout inside the gated
++pattern blocks chunking.
++
++Giving each random operation its own key would make it pure and remove the
++ordering constraint. That is a design choice still open.
++
++## Benchmark
++
++```bash
++OMP_NUM_THREADS=1 python3 bench.py --out mymachine.json
++python3 bench.py --compare first.json second.json
++```
++
+ ## Known limits
+ 
+ - `canonical_json` is deterministic but not canonical: renaming a node or
+   reordering independent nodes changes the text.
+-- Node order is not optimized to reduce memory.
++- The order search is exponential and only practical for small graphs.
+ - `rmsnorm` loops over rows in Python, which is slow for many short rows.
+ - `time` and `predict` describe the direct schedule, not a chunked one.
+ - Non-finite values are not rejected; `matmul` can overflow float32.
+ - Elementwise operations accept any equal shapes; `matmul` is rank 2 only.
+ - CPU only. No GPU backend; no other fusion or optimization.
++- The random stream is NumPy's; a seed need not reproduce across NumPy versions.
+diff --git a/bench.py b/bench.py
+new file mode 100644
+index 0000000..cceecde
+--- /dev/null
++++ b/bench.py
+@@ -0,0 +1,136 @@
++"""Time the direct schedule against budgeted schedules on this machine.
++
++    python3 bench.py --out laptop.json
++    python3 bench.py --compare laptop.json desktop.json
++
++For comparable results, fix the BLAS thread count first, for example with
++OMP_NUM_THREADS=1 (or OPENBLAS_NUM_THREADS / MKL_NUM_THREADS).
++"""
++
++import argparse
++import json
++import os
++import platform
++import random
++import statistics
++import time
++
++import numpy as np
++
++import mini_ail as ail
++
++BATCH, HIDDEN = 8, 1024
++BUDGETS = [None, 1 << 20, 1 << 19]
++
++
++def measure(width, repetitions):
++    source = (ail.CANONICAL_FFN.replace("8192", str(HIDDEN))
++              .replace("28672", str(width)))
++    graph = ail.build(source)
++    rng = np.random.default_rng(0)
++    feeds = {
++        item["id"]: rng.standard_normal(item["shape"], dtype=np.float32) * 0.02
++        for item in graph["inputs"]
++    }
++    plans = {budget: ail.plan(graph, budget) for budget in BUDGETS}
++    samples = {budget: [] for budget in BUDGETS}
++    outputs = {
++        budget: ail._execute(graph, feeds, p["steps"])["n6"]  # warm-up
++        for budget, p in plans.items()
++    }
++    order = list(BUDGETS)
++
++    # Schedules are shuffled in every round, so that drift affects all alike.
++    for _ in range(repetitions):
++        random.shuffle(order)
++
++        for budget in order:
++            start = time.perf_counter()
++            ail._execute(graph, feeds, plans[budget]["steps"])
++            samples[budget].append(time.perf_counter() - start)
++
++    reference = outputs[None]
++    rows = []
++
++    for budget in BUDGETS:
++        ratios = [s / d for s, d in zip(samples[budget], samples[None])]
++        low, median, high = statistics.quantiles(ratios, n=4)
++        rows.append({
++            "width": width,
++            "budget": budget,
++            "chunk": plans[budget]["chunk"],
++            "planned_peak_bytes": plans[budget]["peak_activation_bytes"],
++            "median_ms": 1000 * statistics.median(samples[budget]),
++            "ratio_to_direct": {"q1": low, "median": median, "q3": high},
++            "max_relative_difference": float(
++                np.abs(outputs[budget] - reference).max()
++                / np.abs(reference).max()),
++            "samples_s": samples[budget],
++        })
++
++    return rows
++
++
++def show(report):
++    machine = report["machine"]
++    print(f"{machine['platform']}, {machine['cpu_count']} CPUs, "
++          f"NumPy {machine['numpy']}, threads {machine['threads']}")
++    print(f"{'width':>7} {'budget':>9} {'chunk':>6} {'ms':>8}  "
++          f"time/direct [quartiles]  rel.diff")
++
++    for row in report["rows"]:
++        r = row["ratio_to_direct"]
++        print(f"{row['width']:>7} {row['budget'] or 'none':>9} "
++              f"{row['chunk'] or '-':>6} {row['median_ms']:>8.1f}  "
++              f"{r['median']:.3f} [{r['q1']:.3f}, {r['q3']:.3f}]   "
++              f"{row['max_relative_difference']:.1e}")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    parser.add_argument("--out", help="write the full report to this file")
++    parser.add_argument("--widths", type=int, nargs="+",
++                        default=[4096, 16384, 65536])
++    parser.add_argument("--repetitions", type=int, default=30)
++    parser.add_argument("--compare", nargs="+", help="print saved reports")
++    args = parser.parse_args()
++
++    if args.compare:
++        for path in args.compare:
++            with open(path, encoding="utf-8") as handle:
++                print(f"\n== {path}")
++                show(json.load(handle))
++        return
++
++    if args.repetitions < 2:
++        parser.error("--repetitions must be at least 2")
++
++    report = {
++        "machine": {
++            "platform": platform.platform(),
++            "processor": platform.processor() or platform.machine(),
++            "cpu_count": os.cpu_count(),
++            "python": platform.python_version(),
++            "numpy": np.__version__,
++            "threads": {
++                name: os.environ[name]
++                for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
++                             "MKL_NUM_THREADS")
++                if name in os.environ
++            } or "library default",
++        },
++        "batch": BATCH,
++        "hidden": HIDDEN,
++        "repetitions": args.repetitions,
++        "rows": [row for width in args.widths
++                 for row in measure(width, args.repetitions)],
++    }
++    show(report)
++
++    if args.out:
++        with open(args.out, "w", encoding="utf-8") as handle:
++            json.dump(report, handle, indent=1)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/mini_ail.py b/mini_ail.py
+index a37d695..e112a81 100644
+--- a/mini_ail.py
++++ b/mini_ail.py
+@@ -16,9 +16,13 @@ VERSION = "0.1"
+ DTYPE = "float32"
+ 
+ SUPPORTED_OPS = {
+-    "rmsnorm", "matmul", "silu", "multiply", "add"
++    "rmsnorm", "matmul", "silu", "multiply", "add", "dropout"
+ }
+ 
++# Operations with an effect. "rng" operations draw from one random stream, so
++# a schedule must keep them in source order and run each exactly once.
++EFFECTS = {"dropout": "rng"}
++
+ CANONICAL_FFN = """
+ input input = [8, 8192]
+ param up    = [8192, 28672]
+@@ -88,7 +92,7 @@ def _numel(shape):
+ 
+ 
+ def _infer(op, arg_shapes):
+-    if op in {"rmsnorm", "silu"}:
++    if op in {"rmsnorm", "silu", "dropout"}:
+         if len(arg_shapes) != 1:
+             raise ValueError(f"{op} expects 1 argument")
+         return list(arg_shapes[0])
+@@ -432,6 +436,10 @@ def _node_cost(node, shapes):
+         flops = 4 * out_n
+         logical_bytes = 8 * out_n
+ 
++    elif op == "dropout":
++        flops = 2 * out_n
++        logical_bytes = 8 * out_n
++
+     elif op in {"multiply", "add"}:
+         flops = out_n
+         logical_bytes = 12 * out_n
+@@ -565,7 +573,16 @@ def _workspace(node):
+     return 0
+ 
+ 
+-def _kernel(node, args):
++def _dropout(x, out, rng):
++    """Keep each element with probability 1/2 and double what is kept."""
++    rng.random(dtype=np.float32, out=out)
++    np.multiply(out, 2.0, out=out)
++    np.floor(out, out=out)          # 0 or 1
++    np.multiply(out, 2.0, out=out)  # 0 or 2
++    return np.multiply(out, x, out=out)
++
++
++def _kernel(node, args, rng=None):
+     op = node["op"]
+ 
+     if op == "rmsnorm":
+@@ -573,6 +590,9 @@ def _kernel(node, args):
+ 
+     out = np.empty(node["shape"], np.float32)
+ 
++    if op == "dropout":
++        return _dropout(args[0], out, rng)
++
+     if op == "silu":
+         return _silu(args[0], out, np.empty(node["shape"], np.float32))
+ 
+@@ -739,15 +759,130 @@ def _account(graph, steps):
+     return max(peak, live + copies)
+ 
+ 
++class ScheduleError(ValueError):
++    """A schedule breaks a data or effect dependency."""
++
++
++def _requirements(steps):
++    """For each step, the indices of the steps that must run before it."""
++
++    index = {step["id"]: i for i, step in enumerate(steps)}
++    required = [{index[a] for a in step["args"] if a in index} for step in steps]
++    previous = None
++
++    for i, step in enumerate(steps):
++        if step["kind"] in EFFECTS:
++            if previous is not None:
++                required[i].add(previous)
++            previous = i
++
++    return required
++
++
++def check_order(source_steps, ordered_steps):
++    """Raise ScheduleError unless ordered_steps is a legal reordering."""
++
++    ids = [step["id"] for step in source_steps]
++    order = [step["id"] for step in ordered_steps]
++
++    if sorted(ids) != sorted(order):
++        raise ScheduleError("every step must run exactly once")
++
++    position = {ident: i for i, ident in enumerate(order)}
++
++    for i, before in enumerate(_requirements(source_steps)):
++        for j in before:
++            if position[ids[j]] > position[ids[i]]:
++                raise ScheduleError(f"{ids[j]} must run before {ids[i]}")
++
++
++def _best_order(steps, outputs, max_states=4096):
++    """An order of least peak among all legal orders.
++
++    Exhaustive dynamic programming over the sets of finished steps. Returns
++    None if more than max_states sets would be needed.
++    """
++
++    required = [sum(1 << j for j in before) for before in _requirements(steps)]
++    index = {step["id"]: i for i, step in enumerate(steps)}
++    consumers = [0] * len(steps)
++
++    for i, step in enumerate(steps):
++        for arg in step["args"]:
++            if arg in index:
++                consumers[index[arg]] |= 1 << i
++
++    full = (1 << len(steps)) - 1
++    memo = {full: (0, None)}
++
++    def live(done):
++        return sum(
++            step["out_bytes"]
++            for i, step in enumerate(steps)
++            if done >> i & 1
++            and (step["id"] in outputs or consumers[i] & ~done)
++        )
++
++    def solve(done):
++        if done in memo:
++            return memo[done][0]
++
++        if len(memo) >= max_states:
++            raise OverflowError
++
++        held = live(done)
++        best = None
++
++        for i, step in enumerate(steps):
++            if done >> i & 1 or required[i] & ~done:
++                continue
++
++            here = held + step["out_bytes"] + step["workspace_bytes"]
++            peak = max(here, solve(done | 1 << i))
++
++            if best is None or peak < best[0]:
++                best = (peak, i)
++
++        memo[done] = best
++        return best[0]
++
++    try:
++        solve(0)
++    except (OverflowError, RecursionError):
++        return None
++
++    done, order = 0, []
++
++    while done != full:
++        i = memo[done][1]
++        order.append(steps[i])
++        done |= 1 << i
++
++    return order
++
++
++def _schedule(graph, chunk):
++    """Source order, or a legal order with a lower peak if one is found."""
++
++    steps = _steps(graph, chunk)
++    better = _best_order(steps, set(graph["outputs"]))
++
++    if better and _account(graph, better) < _account(graph, steps):
++        check_order(steps, better)
++        return better
++
++    return steps
++
++
+ def plan(graph, budget=None):
+     """Choose a schedule whose activation peak is at most budget bytes.
+ 
+     "Activations" are arrays allocated during execution, outputs included.
+     Inputs, parameters, Python object overhead and BLAS internal buffers are
+-    not counted. The unfused schedule is used if it fits. Otherwise the gated
+-    feed-forward pattern is chunked with the widest chunk that fits. This is
+-    not a search over all schedules: BudgetError does not show that no
+-    schedule exists.
++    not counted. Tried in turn: source order; a reordering; and the gated
++    feed-forward pattern chunked with the widest chunk that fits. Operations
++    with effects keep their source order. BudgetError does not show that no
++    schedule of any kind exists.
+     """
+ 
+     graph = from_graph(graph)
+@@ -760,37 +895,44 @@ def plan(graph, budget=None):
+             raise ValueError("budget must be a non-negative integer (bytes)")
+ 
+         if peak > budget:
+-            widest = max(max(node["shape"]) for node in graph["nodes"])
+-            widest = max(
+-                [widest] + [d for item in graph["inputs"] for d in item["shape"]]
++            steps = _schedule(graph, None)
++            peak = _account(graph, steps)
++
++        if peak > budget:
++            low, high = 1, max(
++                d for item in graph["inputs"] + graph["nodes"]
++                for d in item["shape"]
+             )
+-            low, high, chunk = 1, widest, None
++            smallest = peak
+ 
+-            # The fused peak never decreases as the chunk widens.
++            # The least peak over all orders never decreases as the chunk
++            # widens. If the order search gives up, the result still fits the
++            # budget but may not use the widest chunk.
+             while low <= high:
+                 middle = (low + high) // 2
++                candidate = _schedule(graph, middle)
++                size = _account(graph, candidate)
++                smallest = min(smallest, size)
+ 
+-                if _account(graph, _steps(graph, middle)) <= budget:
+-                    chunk, low = middle, middle + 1
++                if size <= budget:
++                    chunk, steps, peak = middle, candidate, size
++                    low = middle + 1
+                 else:
+                     high = middle - 1
+ 
+             if chunk is None:
+-                smallest = min(peak, _account(graph, _steps(graph, 1)))
+                 raise BudgetError(
+-                    f"budget {budget} bytes; smallest peak available here "
++                    f"budget {budget} bytes; smallest peak found "
+                     f"is {smallest} bytes"
+                 )
+ 
+-            steps = _steps(graph, chunk)
+-            peak = _account(graph, steps)
+-
+     fused = [step["id"] for step in steps if step["kind"] == "gated_matmul"]
+ 
+     return {
+         "peak_activation_bytes": peak,
+         "chunk": chunk,
+         "fused": fused,
++        "order": [step["id"] for step in steps],
+         "steps": steps,
+     }
+ 
+@@ -799,7 +941,19 @@ def plan(graph, budget=None):
+ # Execution
+ # ------------------------------------------------------------
+ 
+-def run(graph, feeds, budget=None):
++def _stream(graph, seed):
++    """The random stream of one execution, or None if the graph needs none."""
++
++    if not any(node["op"] in EFFECTS for node in graph["nodes"]):
++        return None
++
++    if seed is None:
++        raise ValueError("this graph uses random operations: pass seed=")
++
++    return np.random.default_rng(seed)
++
++
++def run(graph, feeds, budget=None, seed=None):
+     """Execute a graph with NumPy and return {output id: float32 array}.
+ 
+     With a budget (bytes), raise BudgetError before computing anything if
+@@ -807,10 +961,11 @@ def run(graph, feeds, budget=None):
+     """
+ 
+     graph, feeds = _prepare(graph, feeds)
+-    return _execute(graph, feeds, plan(graph, budget)["steps"])
++    steps = plan(graph, budget)["steps"]
++    return _execute(graph, feeds, steps, _stream(graph, seed))
+ 
+ 
+-def _execute(graph, feeds, steps):
++def _execute(graph, feeds, steps, rng=None):
+     """Execute planned steps, releasing each value after its last use."""
+ 
+     values = dict(feeds)
+@@ -821,7 +976,7 @@ def _execute(graph, feeds, steps):
+         if step["kind"] == "gated_matmul":
+             values[step["id"]] = _fused_kernel(step, *args)
+         else:
+-            values[step["id"]] = _kernel(step["node"], args)
++            values[step["id"]] = _kernel(step["node"], args, rng)
+ 
+         args = None
+ 
+@@ -886,13 +1041,14 @@ def time(graph, feeds, n=5):
+     graph, feeds = _prepare(graph, feeds)
+ 
+     steps = plan(graph)["steps"]
+-    _execute(graph, feeds, steps)  # Warm-up
++    _execute(graph, feeds, steps, _stream(graph, 0))  # Warm-up
+ 
+     samples = []
+ 
+     for _ in range(n):
++        rng = _stream(graph, 0)
+         start = _time.perf_counter()
+-        _execute(graph, feeds, steps)
++        _execute(graph, feeds, steps, rng)
+         samples.append(_time.perf_counter() - start)
+ 
+     return {
+@@ -1038,6 +1194,8 @@ def _demo():
+ 
+     canonical = build(CANONICAL_FFN)
+     print(f"canonical activation peak: {plan(canonical)['peak_activation_bytes']:,}")
++    moved = plan(canonical, budget=3 * 1024 * 1024)
++    print(f"  reordered:  {moved['peak_activation_bytes']:,} (no chunking)")
+     tight = plan(canonical, budget=1024 * 1024)
+     print(f"  under 1 MiB: {tight['peak_activation_bytes']:,} (chunk {tight['chunk']:,})")
+ 
+diff --git a/test_mini_ail.py b/test_mini_ail.py
+index ac812e1..84353d2 100644
+--- a/test_mini_ail.py
++++ b/test_mini_ail.py
+@@ -1,3 +1,4 @@
++import itertools
+ import json
+ import math
+ import pathlib
+@@ -9,6 +10,7 @@ import unittest
+ 
+ import numpy as np
+ 
++import bench
+ import mini_ail as ail
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+@@ -147,7 +149,7 @@ def random_case(seed):
+ 
+     for i in range(r.randint(1, 6)):
+         op = r.choice(["rmsnorm", "silu", "add", "multiply", "matmul",
+-                       "ffn", "ffn"])
++                       "dropout", "ffn", "ffn"])
+         a = r.choice(pool)
+ 
+         if op == "ffn":
+@@ -156,7 +158,8 @@ def random_case(seed):
+                     f"s{i} = silu(q{i})", f"r{i} = multiply({pair})",
+                     f"v{i} = matmul(r{i}, d)"]
+         else:
+-            args = {"rmsnorm": [a], "silu": [a], "matmul": [a, "w"]}.get(op)
++            args = {"rmsnorm": [a], "silu": [a], "dropout": [a],
++                    "matmul": [a, "w"]}.get(op)
+             args = args or [a, r.choice(pool)]
+             src.append(f"v{i} = {op}({', '.join(args)})")
+ 
+@@ -179,10 +182,11 @@ def random_case(seed):
+ 
+ 
+ def traced_run(graph, feeds, steps):
+-    ail._execute(graph, feeds, steps)  # warm-up
++    ail._execute(graph, feeds, steps, ail._stream(graph, 0))  # warm-up
++    rng = ail._stream(graph, 0)
+     tracemalloc.start()
+     try:
+-        out = ail._execute(graph, feeds, steps)
++        out = ail._execute(graph, feeds, steps, rng)
+         return out, tracemalloc.get_traced_memory()[1]
+     finally:
+         tracemalloc.stop()
+@@ -260,6 +264,98 @@ class Memory(unittest.TestCase):
+         np.testing.assert_allclose(ail.run(graph, {"x": x, "w": w})["y"], x @ w)
+ 
+ 
++TWO_DROPOUTS = """
++input x = [4, 64]
++a = silu(x)
++p = dropout(a)
++q = dropout(x)
++y = add(p, q)
++output y
++"""
++
++
++class Ordering(unittest.TestCase):
++    def test_reordering_lowers_the_canonical_peak(self):
++        graph = ail.build(ail.CANONICAL_FFN)
++        moved = ail.plan(graph, budget=3 * 2 ** 20)
++        self.assertIsNone(moved["chunk"])
++        self.assertEqual(moved["peak_activation_bytes"], 3_014_656)
++        self.assertLess(moved["order"].index("n2"), moved["order"].index("n1"))
++
++    def test_reordering_is_bitwise_identical(self):
++        graph = ail.build(ail.SMALL_FFN)
++        feeds = small_feeds()
++        budget = 30_000
++        self.assertIsNone(ail.plan(graph, budget)["chunk"])
++        np.testing.assert_array_equal(
++            ail.run(graph, feeds, budget=budget)["n6"],
++            ail.run(graph, feeds)["n6"])
++
++    def test_order_is_optimal_on_small_graphs(self):
++        checked = 0
++
++        for seed in range(400):
++            graph, _ = random_case(seed)
++            steps = ail._steps(graph)
++
++            if len(steps) > 6:
++                continue
++
++            peaks = []
++
++            for order in itertools.permutations(steps):
++                try:
++                    ail.check_order(steps, order)
++                except ail.ScheduleError:
++                    continue
++                peaks.append(ail._account(graph, order))
++
++            found = ail._best_order(steps, set(graph["outputs"]))
++            self.assertEqual(ail._account(graph, found), min(peaks))
++            checked += 1
++
++        self.assertGreater(checked, 50)
++
++
++class Effects(unittest.TestCase):
++    def setUp(self):
++        self.graph = ail.build(TWO_DROPOUTS)
++        self.feeds = {"x": np.ones((4, 64), np.float32)}
++        self.steps = ail._steps(self.graph)
++
++    def test_seed_is_required_and_reproducible(self):
++        with self.assertRaises(ValueError):
++            ail.run(self.graph, self.feeds)
++        first = ail.run(self.graph, self.feeds, seed=3)["y"]
++        np.testing.assert_array_equal(
++            ail.run(self.graph, self.feeds, seed=3)["y"], first)
++        self.assertFalse(np.array_equal(
++            ail.run(self.graph, self.feeds, seed=4)["y"], first))
++
++    def test_dropout_values(self):
++        graph = ail.build("input x = [50, 200]\ny = dropout(x)\noutput y")
++        out = ail.run(graph, {"x": np.ones((50, 200))}, seed=0)["y"]
++        self.assertEqual(set(np.unique(out)), {0.0, 2.0})
++        self.assertAlmostEqual(float(out.mean()), 1.0, delta=0.05)
++
++    def test_swapping_random_operations_is_rejected(self):
++        by_id = {step["id"]: step for step in self.steps}
++        swapped = [by_id[i] for i in ("q", "a", "p", "y")]
++        with self.assertRaises(ail.ScheduleError):
++            ail.check_order(self.steps, swapped)
++        # The rejection matters: this order computes something else.
++        legal = ail._execute(self.graph, self.feeds, self.steps,
++                             np.random.default_rng(3))["y"]
++        illegal = ail._execute(self.graph, self.feeds, swapped,
++                               np.random.default_rng(3))["y"]
++        self.assertFalse(np.array_equal(legal, illegal))
++
++    def test_repeating_or_skipping_a_step_is_rejected(self):
++        for order in (self.steps + self.steps[1:2], self.steps[:-1]):
++            with self.assertRaises(ail.ScheduleError):
++                ail.check_order(self.steps, order)
++
++
+ class Tools(unittest.TestCase):
+     def test_verify(self):
+         self.assertTrue(ail.verify(np.ones(3), np.ones(3)))
+@@ -283,6 +379,12 @@ class Tools(unittest.TestCase):
+                 ail.predict(graph, {key: bad for key in db})
+ 
+ 
++class Benchmark(unittest.TestCase):
++    def test_small_measurement(self):
++        rows = bench.measure(64, 2)
++        self.assertEqual([row["budget"] for row in rows], bench.BUDGETS)
++
++
+ class Readme(unittest.TestCase):
+     def test_demo_output_matches_readme(self):
+         out = subprocess.run(
+-- 
+2.43.0
+
+
+From 8bec830de596860c56d9ed5eba04d38dd3afe2c1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:18:08 +0000
+Subject: [PATCH 4/4] Make dropout keyed and pure; add state with load/store
+ effects
+
+- Breaking: dropout takes an explicit integer key
+- state declarations are caller-owned buffers, updated in place
+- Conflicting uses of one state keep their order; aliasing is rejected
+- Workspace is tested for every kernel over a shape grid
+---
+ README.md        |  58 +++++++---
+ mini_ail.py      | 227 +++++++++++++++++++++++++++++++--------
+ test_mini_ail.py | 272 +++++++++++++++++++++++++++++++++--------------
+ 3 files changed, 418 insertions(+), 139 deletions(-)
+
+diff --git a/README.md b/README.md
+index 760f948..04db610 100644
+--- a/README.md
++++ b/README.md
+@@ -47,13 +47,16 @@ output n6
+ ```
+ 
+ One statement per line; `#` starts a comment. Names are defined once, before
+-use. `output` is required, comes last and may list several names.
++use. `output` is required, comes last and may list several names. Declarations
++are `input`, `param` or `state`.
+ 
+ | Operation | Shape rule | FLOPs | Logical bytes |
+ |---|---|---:|---:|
+ | `rmsnorm(x)` | same as `x` | 4N | 8N |
+ | `silu(x)` | same as `x` | 4N | 8N |
+-| `dropout(x)` | same as `x` | 2N | 8N |
++| `dropout(x, key)` | same as `x` | 2N | 8N |
++| `load(s)` | same as state `s` | 0 | 8N |
++| `store(s, x)` | `x` matches state `s`; returns a copy of `x` | 0 | 12N |
+ | `add(a, b)`, `multiply(a, b)` | equal shapes | N | 12N |
+ | `matmul(a, b)` | (m,k), (k,n) → (m,n) | 2mkn | 4(mk + kn + mn) |
+ 
+@@ -70,7 +73,7 @@ neither DRAM traffic nor memory footprint. All tensors are float32.
+ | `canonical_json(graph)` | deterministic JSON |
+ | `count(graph)` | FLOPs and logical bytes |
+ | `plan(graph, budget=None)` | choose a schedule and give its peak activation bytes |
+-| `run(graph, feeds, budget=None, seed=None)` | execute with NumPy |
++| `run(graph, feeds, budget=None, seed=None, state=None)` | execute with NumPy |
+ | `check_order(steps, order)` | reject an illegal reordering |
+ | `verify(actual, reference)` | compare shapes and values within a tolerance |
+ | `time(graph, feeds)` | measure on this machine |
+@@ -87,7 +90,7 @@ run(graph, feeds, budget=2**20)               # raises BudgetError if impossible
+ 
+ **What is counted.** Array data allocated during execution: intermediate
+ values, kernel workspace and outputs. Values are released after their last use.
+-Inputs, parameters, Python object overhead and BLAS internal buffers are **not**
++Inputs, parameters, state buffers, Python object overhead and BLAS internal buffers are **not**
+ counted, so this is not a bound on process memory.
+ 
+ **Order.** If source order is too large, all legal orders are searched for the
+@@ -96,7 +99,8 @@ canonical block it computes the gate branch first. Reordering does not change
+ which kernels run or on what values.
+ 
+ **Workspace per operation.** `silu` uses 4N bytes, `rmsnorm` one float64 row,
+-the others none.
++the others none. The tests check each kernel over a grid of shapes, allowing
++8,192 bytes of overhead.
+ 
+ **Rewrite.** If the direct schedule is too large, this pattern is computed over
+ column blocks of U and G, provided its intermediates are used nowhere else:
+@@ -118,19 +122,43 @@ One manual measurement (Linux, one core, H=1024, B=8, I=65536 and 131072)
+ showed resident memory rising about 1–1.5 MB more than the plan, the same for
+ both values of I.
+ 
+-## Effects
++## Randomness
+ 
+-`dropout(x)` keeps each element with probability 1/2 and doubles the kept ones.
+-It is the only operation with an effect: it draws from a random stream shared by
+-the whole execution, so `run` requires `seed=`.
++`dropout(x, key)` keeps each element with probability 1/2 and doubles the kept
++ones. The mask depends only on the run's `seed`, the key and the shape, so the
++operation is pure. Two calls with the same key and shape give the same mask:
++use different keys for independent masks.
+ 
+-A legal schedule runs every step once, after its inputs, and keeps random steps
+-in source order. `check_order` enforces this; a test shows that swapping two
+-dropouts is rejected and would change the result. Dropout inside the gated
+-pattern blocks chunking.
++## State and effects
+ 
+-Giving each random operation its own key would make it pure and remove the
+-ordering constraint. That is a design choice still open.
++```text
++input x = [2, 8]
++state c = [2, 8]
++old = load(c)
++new = store(c, x)
++now = load(c)
++y = add(old, now)
++output y, new
++```
++
++```python
++cache = np.zeros((2, 8), np.float32)
++run(graph, {"x": x}, state={"c": cache})   # cache is updated in place
++```
++
++`load` and `store` are the only operations with effects. For each state, a
++`load` stays after the last earlier `store`, and a `store` stays after that
++`store` and every `load` since. Loads of one state, and uses of different
++states, may be reordered. `check_order` enforces this.
++
++**Why legal orders agree.** Assume deterministic kernels, `load` returning a
++copy, and no two names sharing memory (`run` rejects overlapping state). Then
++steps that may be swapped do not affect each other, and any legal order can be
++reached from source order by such swaps. So all legal orders give the same
++outputs and final state. This is a paper argument, not a machine-checked proof;
++the tests also compare every legal order on small random programs.
++
++A run is not atomic: if a kernel fails part-way, earlier stores remain.
+ 
+ ## Benchmark
+ 
+diff --git a/mini_ail.py b/mini_ail.py
+index e112a81..a78f485 100644
+--- a/mini_ail.py
++++ b/mini_ail.py
+@@ -16,12 +16,11 @@ VERSION = "0.1"
+ DTYPE = "float32"
+ 
+ SUPPORTED_OPS = {
+-    "rmsnorm", "matmul", "silu", "multiply", "add", "dropout"
++    "rmsnorm", "matmul", "silu", "multiply", "add", "dropout", "load", "store"
+ }
+ 
+-# Operations with an effect. "rng" operations draw from one random stream, so
+-# a schedule must keep them in source order and run each exactly once.
+-EFFECTS = {"dropout": "rng"}
++# Effects on a named state buffer. All other operations are pure.
++EFFECTS = {"load": "read", "store": "write"}
+ 
+ CANONICAL_FFN = """
+ input input = [8, 8192]
+@@ -56,7 +55,7 @@ output n6
+ _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+ _IDENT_RE = re.compile(_IDENT)
+ _DECL_RE = re.compile(
+-    rf"(input|param)\s+({_IDENT})\s*=\s*"
++    rf"(input|param|state)\s+({_IDENT})\s*=\s*"
+     r"\[\s*([0-9]+(?:\s*,\s*[0-9]+)*)\s*\]"
+ )
+ _NODE_RE = re.compile(rf"({_IDENT})\s*=\s*({_IDENT})\s*\((.*)\)")
+@@ -64,7 +63,8 @@ _OUTPUT_RE = re.compile(rf"output\s+({_IDENT}(?:\s*,\s*{_IDENT})*)")
+ 
+ _GRAPH_KEYS = {"version", "inputs", "nodes", "outputs"}
+ _INPUT_KEYS = {"id", "kind", "name", "shape", "dtype"}
+-_NODE_KEYS = {"id", "op", "args", "shape", "dtype"}
++_NODE_KEYS = {"id", "op", "args", "shape", "dtype", "key"}
++_MAX_KEY = 2 ** 63 - 1
+ 
+ 
+ # ------------------------------------------------------------
+@@ -92,12 +92,12 @@ def _numel(shape):
+ 
+ 
+ def _infer(op, arg_shapes):
+-    if op in {"rmsnorm", "silu", "dropout"}:
++    if op in {"rmsnorm", "silu", "dropout", "load"}:
+         if len(arg_shapes) != 1:
+             raise ValueError(f"{op} expects 1 argument")
+         return list(arg_shapes[0])
+ 
+-    if op in {"multiply", "add"}:
++    if op in {"multiply", "add", "store"}:
+         if len(arg_shapes) != 2:
+             raise ValueError(f"{op} expects 2 arguments")
+ 
+@@ -142,6 +142,29 @@ def _check_ident(ident, label):
+         raise ValueError(f"{label} is not a valid identifier: {ident!r}")
+ 
+ 
++def _check_node(op, args, key, states, label):
++    """Rules for state arguments and dropout keys."""
++
++    for position, arg in enumerate(args):
++        wants_state = op in EFFECTS and position == 0
++
++        if wants_state and arg not in states:
++            raise ValueError(f"{label}: {op} needs a state first, got {arg}")
++
++        if not wants_state and arg in states:
++            raise ValueError(f"{label}: state {arg} needs load or store")
++
++    if op != "dropout":
++        if key is not None:
++            raise ValueError(f"{label}: only dropout takes a key")
++    elif (
++        isinstance(key, bool)
++        or not isinstance(key, int)
++        or not 0 <= key <= _MAX_KEY
++    ):
++        raise ValueError(f"{label}: dropout needs a non-negative integer key")
++
++
+ def from_graph(graph):
+     """Validate and normalize a serialized graph."""
+ 
+@@ -186,7 +209,7 @@ def from_graph(graph):
+         if ident in known:
+             raise ValueError(f"duplicate identifier: {ident}")
+ 
+-        if kind not in {"input", "param"}:
++        if kind not in {"input", "param", "state"}:
+             raise ValueError(f"invalid input kind: {kind!r}")
+ 
+         dtype = item.get("dtype", DTYPE)
+@@ -211,6 +234,8 @@ def from_graph(graph):
+ 
+         known[ident] = shape
+ 
++    states = {item["id"] for item in inputs if item["kind"] == "state"}
++
+     for item in raw_nodes:
+         if not isinstance(item, dict):
+             raise ValueError("nodes must be objects")
+@@ -240,6 +265,9 @@ def from_graph(graph):
+                 f"node {ident}: undefined or forward reference"
+             )
+ 
++        key = item.get("key")
++        _check_node(op, args, key, states, f"node {ident}")
++
+         inferred = _infer(
+             op,
+             [known[arg] for arg in args]
+@@ -258,18 +286,27 @@ def from_graph(graph):
+         if dtype != DTYPE:
+             raise ValueError(f"node {ident}: only {DTYPE} is supported")
+ 
+-        nodes.append({
++        node = {
+             "id": ident,
+             "op": op,
+             "args": list(args),
+             "shape": inferred,
+             "dtype": dtype,
+-        })
++        }
++
++        if op == "dropout":
++            node["key"] = key
++
++        nodes.append(node)
+ 
+         known[ident] = inferred
+ 
+     for output in raw_outputs:
+-        if not isinstance(output, str) or output not in known:
++        if (
++            not isinstance(output, str)
++            or output not in known
++            or output in states
++        ):
+             raise ValueError(f"invalid graph output: {output!r}")
+ 
+     if len(set(raw_outputs)) != len(raw_outputs):
+@@ -301,6 +338,7 @@ def build(source):
+     nodes = []
+     outputs = None
+     known = {}
++    states = set()
+ 
+     for line_no, raw in enumerate(source.splitlines(), 1):
+         line = raw.split("#", 1)[0].strip()
+@@ -320,7 +358,7 @@ def build(source):
+             outputs = [name.strip() for name in match.group(1).split(",")]
+ 
+             for name in outputs:
+-                if name not in known:
++                if name not in known or name in states:
+                     fail(f"undefined output {name}")
+ 
+             if len(set(outputs)) != len(outputs):
+@@ -357,11 +395,21 @@ def build(source):
+                 "shape": shape,
+                 "dtype": DTYPE,
+             })
++
++            if kind == "state":
++                states.add(name)
+         else:
+             if op not in SUPPORTED_OPS:
+                 fail(f"unsupported operation {op}")
+ 
+             args = [arg.strip() for arg in args_text.split(",")]
++            key = None
++
++            if op == "dropout":
++                if len(args) != 2 or not re.fullmatch(r"[0-9]+", args[1]):
++                    fail("write dropout(tensor, key) with an integer key")
++
++                key = int(args.pop())
+ 
+             if not all(_IDENT_RE.fullmatch(arg) for arg in args):
+                 fail(f"malformed argument list ({args_text})")
+@@ -370,6 +418,7 @@ def build(source):
+                 fail("undefined or forward reference")
+ 
+             try:
++                _check_node(op, args, key, states, name)
+                 shape = _infer(op, [known[arg] for arg in args])
+             except ValueError as error:
+                 fail(str(error))
+@@ -382,6 +431,9 @@ def build(source):
+                 "dtype": DTYPE,
+             })
+ 
++            if key is not None:
++                nodes[-1]["key"] = key
++
+         known[name] = shape
+ 
+     if outputs is None:
+@@ -436,6 +488,14 @@ def _node_cost(node, shapes):
+         flops = 4 * out_n
+         logical_bytes = 8 * out_n
+ 
++    elif op == "load":
++        flops = 0
++        logical_bytes = 8 * out_n
++
++    elif op == "store":
++        flops = 0
++        logical_bytes = 12 * out_n
++
+     elif op == "dropout":
+         flops = 2 * out_n
+         logical_bytes = 8 * out_n
+@@ -491,6 +551,43 @@ def count(graph):
+ # NumPy execution
+ # ------------------------------------------------------------
+ 
++def _prepare_state(graph, feeds, state):
++    """Check the caller's state buffers. They are updated in place."""
++
++    shapes = {
++        item["id"]: item["shape"]
++        for item in graph["inputs"] if item["kind"] == "state"
++    }
++    state = {} if state is None else state
++
++    if not isinstance(state, dict) or set(state) != set(shapes):
++        raise ValueError(f"state must give exactly: {sorted(shapes)}")
++
++    others = list(feeds.values())
++
++    for name, buffer in state.items():
++        if not (
++            isinstance(buffer, np.ndarray)
++            and buffer.dtype == np.float32
++            and buffer.flags.c_contiguous
++            and buffer.flags.aligned
++            and buffer.flags.writeable
++            and list(buffer.shape) == shapes[name]
++        ):
++            raise ValueError(
++                f"state {name} must be a writable contiguous float32 array "
++                f"of shape {shapes[name]}"
++            )
++
++        # The effect rules assume that different names are different memory.
++        if any(np.shares_memory(buffer, other) for other in others):
++            raise ValueError(f"state {name} shares memory with another array")
++
++        others.append(buffer)
++
++    return dict(state)
++
++
+ def _prepare(graph, feeds):
+     graph = from_graph(graph)
+ 
+@@ -499,7 +596,7 @@ def _prepare(graph, feeds):
+ 
+     expected = {
+         item["id"]: item
+-        for item in graph["inputs"]
++        for item in graph["inputs"] if item["kind"] != "state"
+     }
+ 
+     missing = sorted(set(expected) - set(feeds))
+@@ -573,8 +670,12 @@ def _workspace(node):
+     return 0
+ 
+ 
+-def _dropout(x, out, rng):
+-    """Keep each element with probability 1/2 and double what is kept."""
++def _dropout(x, out, seed, key):
++    """Keep each element with probability 1/2 and double what is kept.
++
++    The mask depends only on (seed, key, shape), so the operation is pure.
++    """
++    rng = np.random.default_rng([seed, key])
+     rng.random(dtype=np.float32, out=out)
+     np.multiply(out, 2.0, out=out)
+     np.floor(out, out=out)          # 0 or 1
+@@ -582,7 +683,7 @@ def _dropout(x, out, rng):
+     return np.multiply(out, x, out=out)
+ 
+ 
+-def _kernel(node, args, rng=None):
++def _kernel(node, args, seed=None):
+     op = node["op"]
+ 
+     if op == "rmsnorm":
+@@ -590,8 +691,17 @@ def _kernel(node, args, rng=None):
+ 
+     out = np.empty(node["shape"], np.float32)
+ 
++    if op == "load":
++        np.copyto(out, args[0])
++        return out
++
++    if op == "store":
++        np.copyto(args[0], args[1])
++        np.copyto(out, args[1])
++        return out
++
+     if op == "dropout":
+-        return _dropout(args[0], out, rng)
++        return _dropout(args[0], out, seed, node["key"])
+ 
+     if op == "silu":
+         return _silu(args[0], out, np.empty(node["shape"], np.float32))
+@@ -764,17 +874,32 @@ class ScheduleError(ValueError):
+ 
+ 
+ def _requirements(steps):
+-    """For each step, the indices of the steps that must run before it."""
++    """For each step, the indices of the steps that must run before it.
++
++    A step follows the producers of its arguments. A load follows the last
++    store to the same state; a store follows that store and every load since.
++    """
+ 
+     index = {step["id"]: i for i, step in enumerate(steps)}
+     required = [{index[a] for a in step["args"] if a in index} for step in steps]
+-    previous = None
++    writer, readers = {}, {}
+ 
+     for i, step in enumerate(steps):
+-        if step["kind"] in EFFECTS:
+-            if previous is not None:
+-                required[i].add(previous)
+-            previous = i
++        effect = EFFECTS.get(step["kind"])
++
++        if effect is None:
++            continue
++
++        name = step["args"][0]
++
++        if name in writer:
++            required[i].add(writer[name])
++
++        if effect == "read":
++            readers.setdefault(name, []).append(i)
++        else:
++            required[i].update(readers.pop(name, []))
++            writer[name] = i
+ 
+     return required
+ 
+@@ -879,9 +1004,9 @@ def plan(graph, budget=None):
+ 
+     "Activations" are arrays allocated during execution, outputs included.
+     Inputs, parameters, Python object overhead and BLAS internal buffers are
+-    not counted. Tried in turn: source order; a reordering; and the gated
+-    feed-forward pattern chunked with the widest chunk that fits. Operations
+-    with effects keep their source order. BudgetError does not show that no
++    not counted; neither are state buffers. Tried in turn: source order; a
++    reordering; and the gated feed-forward pattern chunked with the widest
++    chunk that fits. Conflicting uses of one state keep their source order. BudgetError does not show that no
+     schedule of any kind exists.
+     """
+ 
+@@ -941,34 +1066,40 @@ def plan(graph, budget=None):
+ # Execution
+ # ------------------------------------------------------------
+ 
+-def _stream(graph, seed):
+-    """The random stream of one execution, or None if the graph needs none."""
+-
+-    if not any(node["op"] in EFFECTS for node in graph["nodes"]):
++def _check_seed(graph, seed):
++    if not any(node["op"] == "dropout" for node in graph["nodes"]):
+         return None
+ 
+-    if seed is None:
+-        raise ValueError("this graph uses random operations: pass seed=")
++    if (
++        isinstance(seed, bool)
++        or not isinstance(seed, int)
++        or not 0 <= seed <= _MAX_KEY
++    ):
++        raise ValueError("this graph uses dropout: pass a non-negative seed=")
+ 
+-    return np.random.default_rng(seed)
++    return seed
+ 
+ 
+-def run(graph, feeds, budget=None, seed=None):
++def run(graph, feeds, budget=None, seed=None, state=None):
+     """Execute a graph with NumPy and return {output id: float32 array}.
+ 
+-    With a budget (bytes), raise BudgetError before computing anything if
+-    plan() cannot meet it.
++    state maps each state name to a float32 array, which store updates in
++    place. With a budget (bytes), raise BudgetError before computing or
++    writing anything if plan() cannot meet it.
+     """
+ 
+     graph, feeds = _prepare(graph, feeds)
++    state = _prepare_state(graph, feeds, state)
++    seed = _check_seed(graph, seed)
+     steps = plan(graph, budget)["steps"]
+-    return _execute(graph, feeds, steps, _stream(graph, seed))
++    return _execute(graph, feeds, steps, seed, state)
+ 
+ 
+-def _execute(graph, feeds, steps, rng=None):
++def _execute(graph, feeds, steps, seed=None, state=None):
+     """Execute planned steps, releasing each value after its last use."""
+ 
+     values = dict(feeds)
++    values.update(state or {})
+ 
+     for step, dead in zip(steps, _releases(steps, set(graph["outputs"]))):
+         args = [values[arg] for arg in step["args"]]
+@@ -976,7 +1107,7 @@ def _execute(graph, feeds, steps, rng=None):
+         if step["kind"] == "gated_matmul":
+             values[step["id"]] = _fused_kernel(step, *args)
+         else:
+-            values[step["id"]] = _kernel(step["node"], args, rng)
++            values[step["id"]] = _kernel(step["node"], args, seed)
+ 
+         args = None
+ 
+@@ -1032,23 +1163,29 @@ def verify(actual, reference, rtol=1e-4, atol=1e-5):
+ # Runtime measurement
+ # ------------------------------------------------------------
+ 
+-def time(graph, feeds, n=5):
++def time(graph, feeds, n=5, state=None):
+     """Measure CPU execution time in seconds, excluding validation."""
+ 
+     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+         raise ValueError("n must be a positive integer")
+ 
+     graph, feeds = _prepare(graph, feeds)
+-
++    state = _prepare_state(graph, feeds, state)
+     steps = plan(graph)["steps"]
+-    _execute(graph, feeds, steps, _stream(graph, 0))  # Warm-up
++    seed = _check_seed(graph, 0)
++
++    def fresh():
++        # Timing must not change the caller's state.
++        return {name: buffer.copy() for name, buffer in state.items()}
++
++    _execute(graph, feeds, steps, seed, fresh())  # Warm-up
+ 
+     samples = []
+ 
+     for _ in range(n):
+-        rng = _stream(graph, 0)
++        buffers = fresh()
+         start = _time.perf_counter()
+-        _execute(graph, feeds, steps, rng)
++        _execute(graph, feeds, steps, seed, buffers)
+         samples.append(_time.perf_counter() - start)
+ 
+     return {
+diff --git a/test_mini_ail.py b/test_mini_ail.py
+index 84353d2..dd5271c 100644
+--- a/test_mini_ail.py
++++ b/test_mini_ail.py
+@@ -144,12 +144,13 @@ def random_case(seed):
+     m, h, k = dim(), dim(), r.choice([1, 5, 64, 300, 1024])
+     src = [f"input x = [{m}, {h}]", f"param u = [{h}, {k}]",
+            f"param g = [{h}, {k}]", f"param d = [{k}, {h}]",
+-           f"param w = [{h}, {h}]"]
++           f"param w = [{h}, {h}]", f"state c = [{m}, {h}]",
++           f"state e = [{m}, {h}]"]
+     pool = ["x"]
+ 
+     for i in range(r.randint(1, 6)):
+         op = r.choice(["rmsnorm", "silu", "add", "multiply", "matmul",
+-                       "dropout", "ffn", "ffn"])
++                       "dropout", "load", "store", "ffn", "ffn"])
+         a = r.choice(pool)
+ 
+         if op == "ffn":
+@@ -157,8 +158,15 @@ def random_case(seed):
+             src += [f"p{i} = matmul({a}, u)", f"q{i} = matmul({a}, g)",
+                     f"s{i} = silu(q{i})", f"r{i} = multiply({pair})",
+                     f"v{i} = matmul(r{i}, d)"]
++        elif op == "dropout":
++            src.append(f"v{i} = dropout({a}, {r.randint(0, 3)})")
++        elif op == "load":
++            src.append(f"v{i} = load({r.choice('ce')})")
++        elif op == "store":
++            # Only (m, h) values fit the states; every pool value is one.
++            src.append(f"v{i} = store({r.choice('ce')}, {a})")
+         else:
+-            args = {"rmsnorm": [a], "silu": [a], "dropout": [a],
++            args = {"rmsnorm": [a], "silu": [a],
+                     "matmul": [a, "w"]}.get(op)
+             args = args or [a, r.choice(pool)]
+             src.append(f"v{i} = {op}({', '.join(args)})")
+@@ -168,7 +176,7 @@ def random_case(seed):
+     extra = [r.choice(pool) for _ in range(r.randint(0, 2))]
+     src.append("output " + ", ".join(dict.fromkeys([pool[-1]] + extra)))
+     graph = ail.build("\n".join(src))
+-    feeds = {}
++    feeds, state = {}, {}
+ 
+     for item in graph["inputs"]:
+         value = g.standard_normal(item["shape"], dtype=np.float32)
+@@ -176,18 +184,23 @@ def random_case(seed):
+         if item["kind"] == "param":
+             value *= np.float32(0.3 / math.sqrt(item["shape"][0]))
+ 
+-        feeds[item["id"]] = value
++        (state if item["kind"] == "state" else feeds)[item["id"]] = value
+ 
+-    return graph, feeds
++    return graph, feeds, state
+ 
+ 
+-def traced_run(graph, feeds, steps):
+-    ail._execute(graph, feeds, steps, ail._stream(graph, 0))  # warm-up
+-    rng = ail._stream(graph, 0)
++def copies(state):
++    return {name: buffer.copy() for name, buffer in state.items()}
++
++
++def traced_run(graph, feeds, steps, state):
++    """Return outputs, final state and the traced allocation peak."""
++    ail._execute(graph, feeds, steps, 0, copies(state))  # warm-up
++    buffers = copies(state)
+     tracemalloc.start()
+     try:
+-        out = ail._execute(graph, feeds, steps, rng)
+-        return out, tracemalloc.get_traced_memory()[1]
++        out = ail._execute(graph, feeds, steps, 0, buffers)
++        return out, buffers, tracemalloc.get_traced_memory()[1]
+     finally:
+         tracemalloc.stop()
+ 
+@@ -206,9 +219,9 @@ class Memory(unittest.TestCase):
+ 
+     def test_traced_memory_matches_plan(self):
+         for seed in range(120):
+-            graph, feeds = random_case(seed)
++            graph, feeds, state = random_case(seed)
+             full = ail.plan(graph)
+-            reference, _ = traced_run(graph, feeds, full["steps"])
++            reference, final, _ = traced_run(graph, feeds, full["steps"], state)
+ 
+             for fraction in (1.0, 0.5, 0.1):
+                 budget = int(full["peak_activation_bytes"] * fraction)
+@@ -221,7 +234,8 @@ class Memory(unittest.TestCase):
+                 with self.subTest(seed=seed, fraction=fraction):
+                     planned = chosen["peak_activation_bytes"]
+                     self.assertLessEqual(planned, budget)
+-                    out, traced = traced_run(graph, feeds, chosen["steps"])
++                    out, after, traced = traced_run(
++                        graph, feeds, chosen["steps"], state)
+                     # Array data is all there; the rest is object overhead.
+                     self.assertGreaterEqual(traced, planned)
+                     self.assertLessEqual(
+@@ -232,6 +246,11 @@ class Memory(unittest.TestCase):
+                         np.testing.assert_allclose(
+                             out[key], value, rtol=0, atol=1e-4 * scale)
+ 
++                    for key, value in final.items():
++                        scale = max(1e-3, float(np.abs(value).max()))
++                        np.testing.assert_allclose(
++                            after[key], value, rtol=0, atol=1e-4 * scale)
++
+     def test_budgeted_run_matches_independent_reference(self):
+         graph = ail.build(ail.SMALL_FFN)
+         feeds = small_feeds()
+@@ -264,96 +283,191 @@ class Memory(unittest.TestCase):
+         np.testing.assert_allclose(ail.run(graph, {"x": x, "w": w})["y"], x @ w)
+ 
+ 
+-TWO_DROPOUTS = """
+-input x = [4, 64]
+-a = silu(x)
+-p = dropout(a)
+-q = dropout(x)
+-y = add(p, q)
+-output y
++class Dropout(unittest.TestCase):
++    def test_values_and_reproducibility(self):
++        graph = ail.build("input x = [50, 200]\ny = dropout(x, 0)\noutput y")
++        feeds = {"x": np.ones((50, 200))}
++
++        with self.assertRaises(ValueError):
++            ail.run(graph, feeds)
++
++        out = ail.run(graph, feeds, seed=0)["y"]
++        self.assertEqual(set(np.unique(out)), {0.0, 2.0})
++        self.assertAlmostEqual(float(out.mean()), 1.0, delta=0.05)
++        np.testing.assert_array_equal(ail.run(graph, feeds, seed=0)["y"], out)
++        self.assertFalse(np.array_equal(
++            ail.run(graph, feeds, seed=1)["y"], out))
++
++    def test_keys_make_dropout_pure(self):
++        graph = ail.build("input x = [4, 64]\np = dropout(x, 1)\n"
++                          "q = dropout(x, 2)\nr = dropout(x, 1)\n"
++                          "output p, q, r")
++        feeds = {"x": np.ones((4, 64), np.float32)}
++        steps = ail._steps(graph)
++        swapped = steps[::-1]
++        ail.check_order(steps, swapped)
++        first = ail._execute(graph, feeds, steps, 5)
++        second = ail._execute(graph, feeds, swapped, 5)
++
++        for name in "pqr":
++            np.testing.assert_array_equal(first[name], second[name])
++
++        np.testing.assert_array_equal(first["p"], first["r"])
++        self.assertFalse(np.array_equal(first["p"], first["q"]))
++
++    def test_key_round_trips_and_is_checked(self):
++        graph = ail.build("input x = [2, 2]\ny = dropout(x, 7)\noutput y")
++        self.assertEqual(
++            ail.from_graph(json.loads(ail.canonical_json(graph))), graph)
++
++        for body in ("y = dropout(x)", "y = dropout(x, x)",
++                     "y = dropout(x, -1)", "y = silu(x, 1)"):
++            with self.subTest(body), self.assertRaises(ValueError):
++                ail.build(f"input x = [2, 2]\n{body}\noutput y")
++
++
++STATEFUL = """
++input x = [2, 8]
++state c = [2, 8]
++old = load(c)
++new = store(c, x)
++now = load(c)
++y = add(old, now)
++output y, new
+ """
+ 
+ 
+-class Ordering(unittest.TestCase):
+-    def test_reordering_lowers_the_canonical_peak(self):
+-        graph = ail.build(ail.CANONICAL_FFN)
+-        moved = ail.plan(graph, budget=3 * 2 ** 20)
+-        self.assertIsNone(moved["chunk"])
+-        self.assertEqual(moved["peak_activation_bytes"], 3_014_656)
+-        self.assertLess(moved["order"].index("n2"), moved["order"].index("n1"))
++class Effects(unittest.TestCase):
++    def setUp(self):
++        self.graph = ail.build(STATEFUL)
++        self.feeds = {"x": np.full((2, 8), 5, np.float32)}
++        self.steps = ail._steps(self.graph)
+ 
+-    def test_reordering_is_bitwise_identical(self):
+-        graph = ail.build(ail.SMALL_FFN)
+-        feeds = small_feeds()
+-        budget = 30_000
+-        self.assertIsNone(ail.plan(graph, budget)["chunk"])
+-        np.testing.assert_array_equal(
+-            ail.run(graph, feeds, budget=budget)["n6"],
+-            ail.run(graph, feeds)["n6"])
++    def buffers(self):
++        return {"c": np.ones((2, 8), np.float32)}
++
++    def test_state_is_updated_in_place(self):
++        state = self.buffers()
++        out = ail.run(self.graph, self.feeds, state=state)
++        np.testing.assert_array_equal(out["y"], np.full((2, 8), 6))
++        np.testing.assert_array_equal(state["c"], self.feeds["x"])
++        # A second call starts from the stored value.
++        out = ail.run(self.graph, self.feeds, state=state)
++        np.testing.assert_array_equal(out["y"], np.full((2, 8), 10))
+ 
+-    def test_order_is_optimal_on_small_graphs(self):
++    def test_moving_a_load_across_a_store_is_rejected(self):
++        by_id = {step["id"]: step for step in self.steps}
++
++        for order in (("new", "old", "now", "y"), ("old", "now", "new", "y")):
++            wrong = [by_id[i] for i in order]
++            with self.subTest(order), self.assertRaises(ail.ScheduleError):
++                ail.check_order(self.steps, wrong)
++            # The rejection matters: this order computes something else.
++            out = ail._execute(self.graph, self.feeds, wrong,
++                               state=self.buffers())
++            self.assertNotEqual(float(out["y"][0, 0]), 6.0)
++
++    def test_independent_states_and_loads_may_move(self):
++        graph = ail.build("state c = [1, 2]\nstate e = [1, 2]\n"
++                          "input x = [1, 2]\np = load(c)\nq = load(c)\n"
++                          "r = store(e, x)\noutput p, q, r")
++        steps = ail._steps(graph)
++
++        for order in itertools.permutations(steps):
++            ail.check_order(steps, order)
++
++    def test_all_legal_orders_agree(self):
+         checked = 0
+ 
+-        for seed in range(400):
+-            graph, _ = random_case(seed)
++        for seed in range(600):
++            graph, feeds, state = random_case(seed)
+             steps = ail._steps(graph)
++            effects = [s for s in steps if s["kind"] in ail.EFFECTS]
+ 
+-            if len(steps) > 6:
++            if len(steps) > 6 or len(effects) < 2:
+                 continue
+ 
+-            peaks = []
++            expected = None
+ 
+             for order in itertools.permutations(steps):
+                 try:
+                     ail.check_order(steps, order)
+                 except ail.ScheduleError:
+                     continue
+-                peaks.append(ail._account(graph, order))
++                buffers = copies(state)
++                out = ail._execute(graph, feeds, order, 0, buffers)
++                got = [a.tobytes() for a in (*out.values(), *buffers.values())]
++                expected = expected or got
++                self.assertEqual(got, expected)
+ 
+-            found = ail._best_order(steps, set(graph["outputs"]))
+-            self.assertEqual(ail._account(graph, found), min(peaks))
+             checked += 1
+ 
+-        self.assertGreater(checked, 50)
++        self.assertGreater(checked, 20)
+ 
++    def test_state_is_not_a_tensor(self):
++        for body in ("y = silu(c)\noutput y", "y = load(x)\noutput y",
++                     "y = store(x, x)\noutput y",
++                     "y = store(c, c)\noutput y", "y = load(c)\noutput c"):
++            with self.subTest(body), self.assertRaises(ValueError):
++                ail.build(f"input x = [2, 8]\nstate c = [2, 8]\n{body}")
+ 
+-class Effects(unittest.TestCase):
+-    def setUp(self):
+-        self.graph = ail.build(TWO_DROPOUTS)
+-        self.feeds = {"x": np.ones((4, 64), np.float32)}
+-        self.steps = ail._steps(self.graph)
++    def test_aliased_or_unsuitable_state_is_rejected(self):
++        x = self.feeds["x"]
++        bad = [None, {"c": x}, {"c": x.astype(np.float64)},
++               {"c": np.ones((8, 2), np.float32)}]
+ 
+-    def test_seed_is_required_and_reproducible(self):
+-        with self.assertRaises(ValueError):
+-            ail.run(self.graph, self.feeds)
+-        first = ail.run(self.graph, self.feeds, seed=3)["y"]
+-        np.testing.assert_array_equal(
+-            ail.run(self.graph, self.feeds, seed=3)["y"], first)
+-        self.assertFalse(np.array_equal(
+-            ail.run(self.graph, self.feeds, seed=4)["y"], first))
++        for state in bad:
++            with self.assertRaises(ValueError):
++                ail.run(self.graph, self.feeds, state=state)
+ 
+-    def test_dropout_values(self):
+-        graph = ail.build("input x = [50, 200]\ny = dropout(x)\noutput y")
+-        out = ail.run(graph, {"x": np.ones((50, 200))}, seed=0)["y"]
+-        self.assertEqual(set(np.unique(out)), {0.0, 2.0})
+-        self.assertAlmostEqual(float(out.mean()), 1.0, delta=0.05)
++    def test_rejected_budget_leaves_state_untouched(self):
++        state = self.buffers()
+ 
+-    def test_swapping_random_operations_is_rejected(self):
+-        by_id = {step["id"]: step for step in self.steps}
+-        swapped = [by_id[i] for i in ("q", "a", "p", "y")]
+-        with self.assertRaises(ail.ScheduleError):
+-            ail.check_order(self.steps, swapped)
+-        # The rejection matters: this order computes something else.
+-        legal = ail._execute(self.graph, self.feeds, self.steps,
+-                             np.random.default_rng(3))["y"]
+-        illegal = ail._execute(self.graph, self.feeds, swapped,
+-                               np.random.default_rng(3))["y"]
+-        self.assertFalse(np.array_equal(legal, illegal))
+-
+-    def test_repeating_or_skipping_a_step_is_rejected(self):
+-        for order in (self.steps + self.steps[1:2], self.steps[:-1]):
+-            with self.assertRaises(ail.ScheduleError):
+-                ail.check_order(self.steps, order)
++        with self.assertRaises(ail.BudgetError):
++            ail.run(self.graph, self.feeds, budget=1, state=state)
++
++        np.testing.assert_array_equal(state["c"], np.ones((2, 8)))
++
++    def test_time_does_not_change_state(self):
++        state = self.buffers()
++        ail.time(self.graph, self.feeds, n=2, state=state)
++        np.testing.assert_array_equal(state["c"], np.ones((2, 8)))
++
++
++class Workspace(unittest.TestCase):
++    def test_each_kernel_over_a_shape_grid(self):
++        sizes = (1, 2, 7, 64, 513, 2048)
++        sources = {
++            "rmsnorm": "y = rmsnorm(a)", "silu": "y = silu(a)",
++            "add": "y = add(a, b)", "multiply": "y = multiply(a, b)",
++            "dropout": "y = dropout(a, 1)", "matmul": "y = matmul(a, w)",
++            "load": "y = load(s)", "store": "y = store(s, a)",
++        }
++
++        for m in sizes:
++            for n in sizes:
++                header = (f"input a = [{m}, {n}]\ninput b = [{m}, {n}]\n"
++                          f"param w = [{n}, {n}]\nstate s = [{m}, {n}]\n")
++
++                for name, line in sources.items():
++                    if name == "matmul" and n > 513:
++                        continue
++
++                    node = ail.build(header + line + "\noutput y")["nodes"][0]
++                    args = [np.ones((n, n) if arg == "w" else (m, n),
++                                    np.float32) for arg in node["args"]]
++                    ail._kernel(node, args, 0)
++                    tracemalloc.start()
++                    try:
++                        out = ail._kernel(node, args, 0)
++                        peak = tracemalloc.get_traced_memory()[1]
++                    finally:
++                        tracemalloc.stop()
++
++                    declared = out.nbytes + ail._workspace(node)
++                    with self.subTest(op=name, m=m, n=n):
++                        self.assertGreaterEqual(peak, out.nbytes)
++                        self.assertLessEqual(peak, declared + 8192)
+ 
+ 
+ class Tools(unittest.TestCase):
+-- 
+2.43.0
+
