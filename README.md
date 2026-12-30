@@ -1,31 +1,34 @@
 # One block: run, count, time
 
-A model block is written once as an ordinary Python function (`ffn`). The same
-function runs on real arrays, runs on shapes to count operations, or runs with
-each operation timed.
+A feed-forward block is written once as an ordinary Python function (`ffn`).
+The same function runs on real arrays, runs on shapes to count operations, or
+runs with each operation timed.
 
-- `blocks.py`: NumPy, CPU. Tested.
-- `blocks_torch.py`: PyTorch, GPU or CPU. Check the note below before relying on it.
+| File | What it is | Status |
+|---|---|---|
+| `blocks.py` | NumPy, CPU, shared weight buffer | tested on one sandbox CPU |
+| `blocks_torch.py` | PyTorch, GPU if present, else CPU | latest version not run on real PyTorch |
+| `compare_predictors.py` | compares ways of estimating unmeasured batch sizes | run on the same CPU |
+
+## Use
+Calibrate and check in separate processes:
 
     python3 blocks.py calibrate 1 8 48
-    python3 blocks.py check 1 8 12 24 48     # run as a separate process
+    python3 blocks.py check 8 12 24
 
-PyTorch version (GPU if present, else CPU; calibration goes to `torch_calib.json`):
+For PyTorch, use `blocks_torch.py` with the same arguments. Optional settings:
+`H`, `I` (layer sizes, default 8192 and 28672), `DTYPE` (float32, float16,
+bfloat16), `SHARED=1` (one weight buffer, less memory).
+Delete old `*_calib.json` files after updating the code.
 
-    export H=2048 I=7168          # optional smaller layer; default 8192 and 28672
-    python3 blocks_torch.py calibrate 1 8 48
-    python3 blocks_torch.py check 1 8 12 24 48
+## Results
+Prediction draws a straight line between measured times, per operation.
+- `blocks.py`, three fresh checks: within 5% at batches 8, 12 and 24.
+- `compare_predictors.py`, five runs, batches 12 and 24: within 11%, against
+  25% for the earlier method (speed interpolated on a log scale).
 
-`DTYPE` selects float32, float16 or bfloat16. `SHARED=1` uses one weight buffer.
-A review ran the first PyTorch version on a CPU and found predictions off by up
-to 116%. Timing was then changed; the new version has not run on real PyTorch.
-
-## What it shows
-These results are from the NumPy version. The list of counted operations cannot drift from what executes. On one
-sandbox CPU, calibrated batch sizes were predicted within 9% and uncalibrated
-ones (12, 24) within 21%, across three runs.
-
-## What it does not show
-It cannot predict hardware it has not measured. It covers one feed-forward
-block with random weights (the NumPy version shares one buffer). It is not a serving simulator
-and not a new programming language. The count is arithmetic only, not bytes.
+## Limits
+It only predicts between batch sizes measured on the same machine. It covers one
+block with random weights, is not a serving simulator, and is not a new
+programming language. The operation count covers arithmetic, not bytes, and is
+not used in the prediction.

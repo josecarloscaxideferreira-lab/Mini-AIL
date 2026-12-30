@@ -68,12 +68,12 @@ if __name__ == "__main__":
         flops, total = count(b, H, I), sum(times.values())
         assert flops.keys() == times.keys() and np.allclose(out, ffn(x, w))
         if mode == "calibrate":
-            saved[str(b)] = {k: flops[k] / times[k] for k in times}
+            saved[str(b)] = times      # seconds per operation
             print(f"batch {b:3}: measured {total*1e3:.0f} ms")
         else:
             ns = sorted(int(n) for n in saved)
-            pred = sum(flops[k] / np.interp(np.log2(b), np.log2(ns), [saved[str(n)][k] for n in ns])
-                       for k in times)
+            assert ns[0] <= b <= ns[-1], f"batch {b} is outside the calibrated range"
+            pred = sum(np.interp(b, ns, [saved[str(n)][k] for n in ns]) for k in times)   # straight line
             print(f"batch {b:3}: measured {total*1e3:5.0f} ms  error {pred/total-1:+.0%}")
     if mode == "calibrate":
         json.dump(saved, open("block_calib.json", "w"))

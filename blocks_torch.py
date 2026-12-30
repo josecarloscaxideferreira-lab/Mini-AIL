@@ -103,11 +103,11 @@ if __name__ == "__main__":
         line = (f"batch {b:3}: sum of ops {total*1e3:8.2f} ms  whole block {whole*1e3:8.2f} ms  "
                 f"spread {(max(sums) - min(sums)) / total:4.0%}")
         if mode == "calibrate":
-            saved[str(b)] = {k: flops[k] / times[k] for k in times}
+            saved[str(b)] = times      # seconds per operation
         else:
             ns = sorted(int(n) for n in saved if n != "setup")
-            pred = sum(flops[k] / np.interp(np.log2(b), np.log2(ns), [saved[str(n)][k] for n in ns])
-                       for k in times)
+            assert ns[0] <= b <= ns[-1], f"batch {b} is outside the calibrated range"
+            pred = sum(np.interp(b, ns, [saved[str(n)][k] for n in ns]) for k in times)   # straight line
             line += f"  error vs sum {pred/total-1:+.0%}, vs whole {pred/whole-1:+.0%}"
         print(line)
     if mode == "calibrate":
