@@ -6,7 +6,7 @@ SHARED=1 to share one weight buffer (less memory, less realistic).
 import os, sys
 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[var] = "1"
-import json, time
+import json, platform, time
 import numpy as np
 import torch
 
@@ -39,12 +39,16 @@ def measure(f, seconds=0.3, least=7):     # median of many runs, after warm-up
 
 class Value:
     """Stands in for an array. Subclasses decide what an operation means."""
+    def same(self, o):
+        if tuple(self.shape) != tuple(o.shape):
+            raise ValueError(f"shape mismatch: {self.shape} and {o.shape}")
     def __matmul__(self, o):
-        assert self.shape[1] == o.shape[0], f"shape mismatch: {self.shape} @ {o.shape}"
+        if self.shape[1] != o.shape[0]:
+            raise ValueError(f"shape mismatch: {self.shape} @ {o.shape}")
         out = (self.shape[0], o.shape[1])
         return self.op("matmul", torch.matmul, out, 2 * o.shape[0], self, o)
-    def __mul__(self, o): return self.op("mul", torch.mul, self.shape, 1, self, o)
-    def __add__(self, o): return self.op("add", torch.add, self.shape, 1, self, o)
+    def __mul__(self, o): self.same(o); return self.op("mul", torch.mul, self.shape, 1, self, o)
+    def __add__(self, o): self.same(o); return self.op("add", torch.add, self.shape, 1, self, o)
 
 class Count(Value):                       # shapes only: no numbers are computed
     def __init__(self, shape, log): self.shape, self.log = shape, log
@@ -87,7 +91,9 @@ if __name__ == "__main__":
         w = {"gate": random(H, I) * 0.001, "up": random(H, I) * 0.001, "down": random(I, H) * 0.001}
     name = torch.cuda.get_device_name() if DEVICE == "cuda" else "CPU"
     print(f"{name}  H={H} I={I} {dtype}")
-    setup = f"{name} {H} {I} {dtype} shared={shared}"
+    setup = f"{platform.node()} {platform.machine()} {name} threads=1 {H} {I} {dtype} shared={shared}"
+    if mode == "check" and not os.path.exists("torch_calib.json"):
+        sys.exit("no calibration yet: run `calibrate` first")
     saved = {} if mode == "calibrate" else json.load(open("torch_calib.json"))
     if saved and saved["setup"] != setup:
         sys.exit(f"calibration was made for: {saved['setup']}")
@@ -99,16 +105,18 @@ if __name__ == "__main__":
         sums = [sum(p[1].values()) for p in passes]
         flops, total = count(b, H, I), sum(times.values())
         whole = measure(lambda: ffn(x, w))                   # the block as it really runs
-        assert flops.keys() == times.keys() and torch.allclose(out, ffn(x, w), rtol=1e-2)
+        assert flops.keys() == times.keys() and torch.allclose(out, ffn(x, w), rtol=1e-5 if dtype == torch.float32 else 1e-2)
         line = (f"batch {b:3}: sum of ops {total*1e3:8.2f} ms  whole block {whole*1e3:8.2f} ms  "
                 f"spread {(max(sums) - min(sums)) / total:4.0%}")
         if mode == "calibrate":
             saved[str(b)] = times      # seconds per operation
         else:
             ns = sorted(int(n) for n in saved if n != "setup")
-            assert ns[0] <= b <= ns[-1], f"batch {b} is outside the calibrated range"
+            if not ns[0] <= b <= ns[-1]:
+                sys.exit(f"batch {b} is outside the calibrated range")
+            how = "calibrated size" if b in ns else "interpolated"
             pred = sum(np.interp(b, ns, [saved[str(n)][k] for n in ns]) for k in times)   # straight line
-            line += f"  error vs sum {pred/total-1:+.0%}, vs whole {pred/whole-1:+.0%}"
+            line += f"  error vs sum {pred/total-1:+.0%}, vs whole {pred/whole-1:+.0%}  ({how})"
         print(line)
     if mode == "calibrate":
         json.dump({**saved, "setup": setup}, open("torch_calib.json", "w"))

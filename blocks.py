@@ -4,7 +4,7 @@ usage: python3 blocks.py calibrate 1 8 48     then, separately:  python3 blocks.
 import os, sys
 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[var] = "1"
-import json, time
+import json, platform, time
 import numpy as np
 
 # ---- the block: no framework, no handlers in sight ----
@@ -22,12 +22,16 @@ def silu(a):
 
 class Value:
     """Stands in for an array. Subclasses decide what an operation means."""
+    def same(self, o):
+        if tuple(self.shape) != tuple(o.shape):
+            raise ValueError(f"shape mismatch: {self.shape} and {o.shape}")
     def __matmul__(self, o):
-        assert self.shape[1] == o.shape[0], f"shape mismatch: {self.shape} @ {o.shape}"
+        if self.shape[1] != o.shape[0]:
+            raise ValueError(f"shape mismatch: {self.shape} @ {o.shape}")
         out = (self.shape[0], o.shape[1])
         return self.op("matmul", np.matmul, out, 2 * o.shape[0], self, o)
-    def __mul__(self, o): return self.op("mul", np.multiply, self.shape, 1, self, o)
-    def __add__(self, o): return self.op("add", np.add, self.shape, 1, self, o)
+    def __mul__(self, o): self.same(o); return self.op("mul", np.multiply, self.shape, 1, self, o)
+    def __add__(self, o): self.same(o); return self.op("add", np.add, self.shape, 1, self, o)
 
 class Count(Value):                       # shapes only: no numbers are computed
     def __init__(self, shape, log): self.shape, self.log = shape, log
@@ -61,7 +65,12 @@ if __name__ == "__main__":
     rng = np.random.default_rng(0)
     buf = rng.random((H, I), np.float32) * 0.001             # one buffer shared by all weights
     w = {"gate": buf, "up": buf, "down": buf.T}
+    setup = f"{platform.node()} {platform.machine()} threads=1 H={H} I={I} numpy"
+    if mode == "check" and not os.path.exists("block_calib.json"):
+        sys.exit("no calibration yet: run `calibrate` first")
     saved = {} if mode == "calibrate" else json.load(open("block_calib.json"))
+    if saved and saved.pop("setup", None) != setup:
+        sys.exit("calibration came from a different setup: run `calibrate` again")
     for b in batches:
         x = rng.random((b, H), np.float32)
         out, times = timed(x, w)
@@ -72,8 +81,10 @@ if __name__ == "__main__":
             print(f"batch {b:3}: measured {total*1e3:.0f} ms")
         else:
             ns = sorted(int(n) for n in saved)
-            assert ns[0] <= b <= ns[-1], f"batch {b} is outside the calibrated range"
+            if not ns[0] <= b <= ns[-1]:
+                sys.exit(f"batch {b} is outside the calibrated range")
+            how = "calibrated size" if b in ns else "interpolated"
             pred = sum(np.interp(b, ns, [saved[str(n)][k] for n in ns]) for k in times)   # straight line
-            print(f"batch {b:3}: measured {total*1e3:5.0f} ms  error {pred/total-1:+.0%}")
+            print(f"batch {b:3}: measured {total*1e3:5.0f} ms  error {pred/total-1:+.0%}  ({how})")
     if mode == "calibrate":
-        json.dump(saved, open("block_calib.json", "w"))
+        json.dump({**saved, "setup": setup}, open("block_calib.json", "w"))
