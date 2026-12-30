@@ -1,6 +1,7 @@
 """One model block in ordinary Python; run it, count it or time it. PyTorch, GPU if present, else CPU.
 usage: python3 blocks_torch.py calibrate 1 8 48   then:  python3 blocks_torch.py check 1 8 12 24 48
-Options via environment: H, I (layer sizes), DTYPE (float32, float16, bfloat16).
+Options via environment: H, I (layer sizes), DTYPE (float32, float16, bfloat16),
+SHARED=1 to share one weight buffer (less memory, less realistic).
 """
 import os, sys
 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -28,6 +29,14 @@ def silu(a):
     if isinstance(a, Value): return a.op("silu", silu, a.shape, 4)
     return a * torch.sigmoid(a)
 
+def measure(f, seconds=0.3, least=7):     # median of many runs, after warm-up
+    f(); f(); sync()
+    t, spent = [], 0.0
+    while len(t) < least or (spent < seconds and len(t) < 1000):
+        s = time.perf_counter(); f(); sync(); t.append(time.perf_counter() - s)
+        spent += t[-1]
+    return sorted(t)[len(t) // 2]
+
 class Value:
     """Stands in for an array. Subclasses decide what an operation means."""
     def __matmul__(self, o):
@@ -47,10 +56,8 @@ class Timed(Value):                       # real arrays, each operation timed
     def __init__(self, a, times): self.a, self.shape, self.times = a, a.shape, times
     def op(self, name, f, out, per_output, *args):
         arrays = [v.a for v in args or (self,)]
-        result, t = f(*arrays), []
-        for _ in range(5):
-            sync(); s = time.perf_counter(); f(*arrays); sync(); t.append(time.perf_counter() - s)
-        self.times[f"{len(self.times)}:{name}"] = sorted(t)[2]
+        result = f(*arrays)
+        self.times[f"{len(self.times)}:{name}"] = measure(lambda: f(*arrays))
         return Timed(result, self.times)
 
 def count(batch, H, I):
@@ -72,26 +79,36 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     def random(*shape):
         return torch.rand(shape, dtype=dtype, device=DEVICE)
-    buf = random(H, I) * 0.001                               # one buffer shared by all weights
-    w = {"gate": buf, "up": buf, "down": buf.T}
+    shared = os.environ.get("SHARED") == "1"
+    if shared:
+        buf = random(H, I) * 0.001
+        w = {"gate": buf, "up": buf, "down": buf.T}
+    else:
+        w = {"gate": random(H, I) * 0.001, "up": random(H, I) * 0.001, "down": random(I, H) * 0.001}
     name = torch.cuda.get_device_name() if DEVICE == "cuda" else "CPU"
     print(f"{name}  H={H} I={I} {dtype}")
-    setup = f"{name} {H} {I} {dtype}"
+    setup = f"{name} {H} {I} {dtype} shared={shared}"
     saved = {} if mode == "calibrate" else json.load(open("torch_calib.json"))
     if saved and saved["setup"] != setup:
         sys.exit(f"calibration was made for: {saved['setup']}")
     for b in batches:
         x = random(b, H)
-        out, times = timed(x, w)
+        passes = [timed(x, w) for _ in range(3)]
+        out = passes[0][0]
+        times = {k: sorted(p[1][k] for p in passes)[1] for k in passes[0][1]}
+        sums = [sum(p[1].values()) for p in passes]
         flops, total = count(b, H, I), sum(times.values())
+        whole = measure(lambda: ffn(x, w))                   # the block as it really runs
         assert flops.keys() == times.keys() and torch.allclose(out, ffn(x, w), rtol=1e-2)
+        line = (f"batch {b:3}: sum of ops {total*1e3:8.2f} ms  whole block {whole*1e3:8.2f} ms  "
+                f"spread {(max(sums) - min(sums)) / total:4.0%}")
         if mode == "calibrate":
             saved[str(b)] = {k: flops[k] / times[k] for k in times}
-            print(f"batch {b:3}: measured {total*1e3:.0f} ms")
         else:
             ns = sorted(int(n) for n in saved if n != "setup")
             pred = sum(flops[k] / np.interp(np.log2(b), np.log2(ns), [saved[str(n)][k] for n in ns])
                        for k in times)
-            print(f"batch {b:3}: measured {total*1e3:5.0f} ms  error {pred/total-1:+.0%}")
+            line += f"  error vs sum {pred/total-1:+.0%}, vs whole {pred/whole-1:+.0%}"
+        print(line)
     if mode == "calibrate":
         json.dump({**saved, "setup": setup}, open("torch_calib.json", "w"))
