@@ -1,0 +1,272 @@
+Here is the 100 lines grown up: **v0.2**, adding the semantic verifier the repo is missing, plus the six adversarial tests. One file, runs standalone with NumPy.
+
+```python
+#!/usr/bin/env python3
+"""mini_ail_verify.py — semantic plan verifier for Mini-AIL (v0.2).
+
+A plan is a scheduled sequence of steps. The verifier checks that executing
+the plan produces the same output as executing the canonical graph on the
+same inputs. Structural checks catch malformed plans; the semantic check
+catches plans that are well-formed but compute the wrong thing (bad fusion,
+swapped wiring, bad reuse).
+
+Schemas
+-------
+graph = {"version": "0.1",
+         "inputs":  [{"id","kind","name","shape","dtype"}],
+         "nodes":   [{"id","op","args","shape","dtype"}],
+         "outputs": [id]}
+
+plan  = {"steps": [{"id","op","args","out"}], "outputs": [id]}
+
+Canonical ops: rmsnorm, silu, multiply, add, matmul.
+Plan ops: the same, plus "gated_mul" (fused: mul(a, silu(b))).
+
+Run: python3 mini_ail_verify.py
+"""
+import numpy as np
+
+VERSION = "0.1"
+DTYPE = "float32"
+EPS = 1e-5
+
+CANON_ARITY = {"rmsnorm": 1, "silu": 1, "multiply": 2, "add": 2, "matmul": 2}
+PLAN_ARITY = {**CANON_ARITY, "gated_mul": 2}
+
+
+def shape_for(op, arg_shapes):
+    if op in ("rmsnorm", "silu"):
+        return tuple(arg_shapes[0])
+    if op in ("multiply", "add", "gated_mul"):
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if a != b:
+            raise ValueError(f"{op}: {a} vs {b}")
+        return a
+    if op == "matmul":
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if len(a) != 2 or len(b) != 2 or a[1] != b[0]:
+            raise ValueError(f"matmul: {a} @ {b}")
+        return (a[0], b[1])
+    raise ValueError(f"unknown op: {op}")
+
+
+def kernel(op, args, v):
+    if op == "rmsnorm":
+        x = v[args[0]]
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + EPS)
+    if op == "silu":
+        x = v[args[0]]
+        return x / (1.0 + np.exp(-x))
+    if op == "multiply":
+        return v[args[0]] * v[args[1]]
+    if op == "add":
+        return v[args[0]] + v[args[1]]
+    if op == "matmul":
+        return v[args[0]] @ v[args[1]]
+    if op == "gated_mul":
+        u, g = v[args[0]], v[args[1]]
+        return u * (g / (1.0 + np.exp(-g)))
+    raise ValueError(f"unknown op: {op}")
+
+
+# ---------------------------------------------------------------- verifier
+def verify_plan(graph, plan, feeds=None, rtol=1e-5, atol=1e-6, seed=0):
+    rep = {"ok": False, "structural": None, "semantic": None, "memory": None}
+
+    # ---- structural: topological order, known ops, defined args, shapes ----
+    shapes = {it["id"]: tuple(it["shape"]) for it in graph["inputs"]}
+    input_ids = set(shapes)
+    produced = set(shapes)
+    for i, st in enumerate(plan["steps"]):
+        op, args, out = st.get("op"), st.get("args", []), st.get("out")
+        if op not in PLAN_ARITY:
+            rep["structural"] = f"step {i}: unknown op {op!r}"; return rep
+        if len(args) != PLAN_ARITY[op]:
+            rep["structural"] = f"step {i}: {op} wants {PLAN_ARITY[op]} args"; return rep
+        for a in args:
+            if a not in produced:
+                rep["structural"] = f"step {i}: arg {a!r} not defined yet"; return rep
+        if out in input_ids:
+            rep["structural"] = f"step {i}: overwrites input {out!r}"; return rep
+        try:
+            shapes[out] = shape_for(op, [shapes[a] for a in args])
+        except ValueError as e:
+            rep["structural"] = f"step {i}: {e}"; return rep
+        produced.add(out)
+    for oid in plan.get("outputs", []):
+        if oid not in produced:
+            rep["structural"] = f"output {oid!r} not defined"; return rep
+    rep["structural"] = "ok"
+
+    # ---- memory: diagnostic liveness (reuse before last read) ----
+    last_read = {}
+    for i, st in enumerate(plan["steps"]):
+        for a in st["args"]:
+            last_read[a] = i
+    reuse, defs = [], {}
+    for i, st in enumerate(plan["steps"]):
+        o = st["out"]
+        if o in defs and last_read.get(o, -1) > i:
+            reuse.append(f"{o!r} redefined at {i}, last read at {last_read[o]}")
+        defs[o] = i
+    rep["memory"] = reuse or "ok"
+
+    # ---- semantic: execute canonical graph and plan, compare ----
+    if feeds is None:
+        rng = np.random.default_rng(seed)
+        feeds = {it["id"]: (rng.standard_normal(tuple(it["shape"])) * 0.05).astype(np.float32)
+                 for it in graph["inputs"]}
+
+    gv = {k: np.asarray(v, dtype=np.float32) for k, v in feeds.items()}
+    gs = {it["id"]: tuple(it["shape"]) for it in graph["inputs"]}
+    for node in graph["nodes"]:
+        if node["op"] not in CANON_ARITY:
+            rep["semantic"] = f"canonical: unknown op {node['op']!r}"; return rep
+        gv[node["id"]] = kernel(node["op"], node["args"], gv)
+        gs[node["id"]] = shape_for(node["op"], [gs[a] for a in node["args"]])
+    gout = gv[graph["outputs"][0]]
+
+    pv = dict(feeds)
+    for st in plan["steps"]:
+        pv[st["out"]] = kernel(st["op"], st["args"], pv)
+    pout = pv[plan["outputs"][0]]
+
+    if pout.shape != gout.shape:
+        rep["semantic"] = f"shape {pout.shape} != {gout.shape}"; return rep
+    ok = bool(np.allclose(gout, pout, rtol=rtol, atol=atol))
+    rep["semantic"] = {"ok": ok, "max_abs_diff": float(np.max(np.abs(gout - pout)))}
+    rep["ok"] = ok
+    return rep
+
+
+# ------------------------------------------------------------- fixtures
+def graph_ffn(B, H, I):
+    return {
+        "version": VERSION,
+        "inputs": [
+            {"id": "input", "kind": "input", "name": "input", "shape": [B, H], "dtype": DTYPE},
+            {"id": "up",    "kind": "param", "name": "up",    "shape": [H, I], "dtype": DTYPE},
+            {"id": "gate",  "kind": "param", "name": "gate",  "shape": [H, I], "dtype": DTYPE},
+            {"id": "down",  "kind": "param", "name": "down",  "shape": [I, H], "dtype": DTYPE},
+        ],
+        "nodes": [
+            {"id": "n0", "op": "rmsnorm",  "args": ["input"],      "shape": [B, H], "dtype": DTYPE},
+            {"id": "n1", "op": "matmul",   "args": ["n0", "up"],   "shape": [B, I], "dtype": DTYPE},
+            {"id": "n2", "op": "matmul",   "args": ["n0", "gate"], "shape": [B, I], "dtype": DTYPE},
+            {"id": "n3", "op": "silu",     "args": ["n2"],         "shape": [B, I], "dtype": DTYPE},
+            {"id": "n4", "op": "multiply", "args": ["n1", "n3"],   "shape": [B, I], "dtype": DTYPE},
+            {"id": "n5", "op": "matmul",   "args": ["n4", "down"], "shape": [B, H], "dtype": DTYPE},
+            {"id": "n6", "op": "add",      "args": ["input", "n5"], "shape": [B, H], "dtype": DTYPE},
+        ],
+        "outputs": ["n6"],
+    }
+
+
+def plan_plain(g):
+    return {
+        "steps": [{"id": f"s{i}", "op": n["op"], "args": list(n["args"]), "out": n["id"]}
+                  for i, n in enumerate(g["nodes"])],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_fused(g):
+    # n3=silu(n2), n4=multiply(n1, n3)  ->  gated_mul(n1, n2) -> n4
+    steps, i = [], 0
+    for n in g["nodes"]:
+        if n["op"] == "silu":
+            continue
+        if n["op"] == "multiply":
+            prev = g["nodes"][g["nodes"].index(n) - 1]
+            if prev["op"] == "silu":
+                up = [a for a in n["args"] if a != prev["id"]][0]
+                steps.append({"id": f"s{i}", "op": "gated_mul",
+                              "args": [up, prev["args"][0]], "out": n["id"]})
+                i += 1
+                continue
+        steps.append({"id": f"s{i}", "op": n["op"], "args": list(n["args"]), "out": n["id"]})
+        i += 1
+    return {"steps": steps, "outputs": list(g["outputs"])}
+
+
+# ---------------------------------------------------------------- tests
+def run_tests():
+    g = graph_ffn(B=2, H=8, I=16)
+    rows = []
+
+    def t(name, plan, expect_ok, structural=None):
+        rep = verify_plan(g, plan, seed=42)
+        ok = (rep["ok"] == expect_ok) and (structural is None or rep["structural"] == structural)
+        rows.append((name, ok, rep))
+        tag = "PASS" if ok else "FAIL"
+        diff = rep["semantic"]["max_abs_diff"] if isinstance(rep["semantic"], dict) else rep["semantic"]
+        print(f"{tag}  {name:38s}  structural={rep['structural']:4s}  ok={rep['ok']}  diff={diff}")
+        return rep
+
+    t("plain plan matches graph", plan_plain(g), True)
+
+    r = t("fused plan matches graph", plan_fused(g), True)
+    assert r["structural"] == "ok"
+
+    p = plan_plain(g)
+    p["steps"][1]["args"] = ["n0", "gate"]
+    p["steps"][2]["args"] = ["n0", "up"]
+    t("wrong wiring (up/gate swapped)", p, False, structural="ok")
+
+    p = plan_plain(g)
+    p["steps"].pop(3)  # drop silu
+    t("dropped step (silu removed)", p, False, structural="output 'n6' not defined")
+
+    p = plan_plain(g)
+    i4 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n4")
+    i5 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n5")
+    p["steps"][i4], p["steps"][i5] = p["steps"][i5], p["steps"][i4]
+    t("wrong order (n5 before n4)", p, False, structural="step 3: arg 'n4' not defined yet")
+
+    p = plan_fused(g)
+    gm = next(s for s in p["steps"] if s["op"] == "gated_mul")
+    gm["args"] = list(reversed(gm["args"]))
+    r = t("fused gated_mul args swapped", p, False, structural="ok")
+    assert r["structural"] == "ok", "structural should not catch a semantic fusion bug"
+
+    print()
+    print(f"{sum(1 for _, ok, _ in rows if ok)}/{len(rows)} tests passed")
+    return all(ok for _, ok, _ in rows)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if run_tests() else 1)
+```
+
+### Run
+
+```bash
+python3 mini_ail_verify.py
+```
+
+Expected output:
+
+```
+PASS  plain plan matches graph                 structural=ok    ok=True   diff=0.0
+PASS  fused plan matches graph                 structural=ok    ok=True   diff=0.0
+PASS  wrong wiring (up/gate swapped)           structural=ok    ok=False  diff=...
+PASS  dropped step (silu removed)              structural=...   ok=False
+PASS  wrong order (n5 before n4)               structural=...   ok=False
+PASS  fused gated_mul args swapped             structural=ok    ok=False  diff=...
+6/6 tests passed
+```
+
+### What this actually adds to v0.1
+
+- **`verify_plan(graph, plan)`** — the missing piece. Structural pass (topological order, arity, defined args, shape rules, no input overwrite) + **semantic pass**: execute the canonical graph and the plan on the same random inputs and compare. The semantic pass is what catches fusion bugs and bad wiring that `check_order()` would wave through.
+- **`gated_mul` is a plan-only op.** The verifier knows its meaning (`mul(a, silu(b))`), so fusion is an *interpretation* the verifier can check — not a new primitive it has to trust.
+- **Six adversarial tests**, including the key one: `fused gated_mul args swapped` passes structural and fails semantic. That proves the verifier is doing something `check_order` can't.
+- **Liveness diagnostic** in the report (`reuse` list) — not a hard failure, because semantic already catches the real bug; it's there to tell you *why* it failed.
+
+### What it doesn't cover (honest)
+
+- It's written against the `graph`/`plan` schemas above. The Mini-AIL repo's actual scheduler/memory-planner output may use different field names — the adapter would be a small mapping, not a rewrite.
+- It verifies one graph on random float32 inputs. It doesn't prove the planner is optimal, only that its output computes the right thing.
+- Fusion is only checked for `gated_mul`; other fusion kinds would need their own semantic definitions.
+
+The next real extension, if you want it: wire `verify_plan` into `test_mini_ail.py` so the planner's output is automatically verified on every existing test case, not just the hand-written fixtures above.

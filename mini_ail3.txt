@@ -1,0 +1,84 @@
+Both corrections are right. Traced through the code:
+
+### Correction 1 — dropped SiLU
+`plan_plain(g)` steps: index 3 is `silu(n2) → n3`. Popping it moves `multiply(n1, n3) → n4` into index 3. At `i=3`, `args` contains `n3`, which is not in `produced` → error is:
+
+```
+step 3: arg 'n3' not defined yet
+```
+
+### Correction 2 — wrong order
+After swapping index 4 (`n4`) and index 5 (`n5`), the steps are `… silu → n3`, `matmul(n4, down) → n5`, `multiply(n1, n3) → n4`. At `i=4`, `matmul` reads `n4`, which hasn't been produced yet → error is:
+
+```
+step 4: arg 'n4' not defined yet
+```
+
+### Corrected `run_tests()`
+
+```python
+def run_tests():
+    g = graph_ffn(B=2, H=8, I=16)
+    rows = []
+
+    def t(name, plan, expect_ok, structural=None):
+        rep = verify_plan(g, plan, seed=42)
+        ok = (rep["ok"] == expect_ok) and (structural is None or rep["structural"] == structural)
+        rows.append((name, ok, rep))
+        tag = "PASS" if ok else "FAIL"
+        diff = rep["semantic"]["max_abs_diff"] if isinstance(rep["semantic"], dict) else rep["semantic"]
+        print(f"{tag}  {name:38s}  structural={rep['structural']:44s}  ok={rep['ok']}  diff={diff}")
+        return rep
+
+    t("plain plan matches graph", plan_plain(g), True)
+
+    r = t("fused plan matches graph", plan_fused(g), True)
+    assert r["structural"] == "ok"
+
+    p = plan_plain(g)
+    p["steps"][1]["args"] = ["n0", "gate"]
+    p["steps"][2]["args"] = ["n0", "up"]
+    r = t("wrong wiring (up/gate swapped)", p, False, structural="ok")
+    assert r["structural"] == "ok"
+
+    p = plan_plain(g)
+    p["steps"].pop(3)  # drop silu
+    t("dropped step (silu removed)", p, False,
+      structural="step 3: arg 'n3' not defined yet")
+
+    p = plan_plain(g)
+    i4 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n4")
+    i5 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n5")
+    p["steps"][i4], p["steps"][i5] = p["steps"][i5], p["steps"][i4]
+    t("wrong order (n5 before n4)", p, False,
+      structural="step 4: arg 'n4' not defined yet")
+
+    p = plan_fused(g)
+    gm = next(s for s in p["steps"] if s["op"] == "gated_mul")
+    gm["args"] = list(reversed(gm["args"]))
+    r = t("fused gated_mul args swapped", p, False, structural="ok")
+    assert r["structural"] == "ok", "structural must not catch a semantic fusion bug"
+
+    print()
+    print(f"{sum(1 for _, ok, _ in rows if ok)}/{len(rows)} tests passed")
+    return all(ok for _, ok, _ in rows)
+```
+
+### On the important check
+
+The two tests that matter are already in the block and now asserted explicitly:
+
+- **`fused plan matches graph`** → must return `ok=True`, `structural="ok"`.
+- **`fused gated_mul args swapped`** → must return `ok=False`, **`structural="ok"`**.
+
+The `assert r["structural"] == "ok"` on the swapped case is the load-bearing one: it proves the failure comes from the semantic comparison, not from the planner's structural checks. If structural ever fails there instead, that assertion fires and tells you the verifier is rejecting the wrong thing.
+
+`gated_mul(a, b) = a * silu(b)` in the kernel, so:
+- valid fused: `gated_mul(n1, n2) = n1 * silu(n2)` = graph's `multiply(n1, silu(n2))` ✓
+- swapped: `gated_mul(n2, n1) = n2 * silu(n1)` ≠ graph ✗
+
+Both non-zero diff and structural-ok are guaranteed by construction — the shapes are identical `(B, I)` either way.
+
+### Can't execute here
+
+Same as you: no execution tool in this chat. The trace above confirms the corrected strings; when you run `python3 mini_ail_verify.py` locally with NumPy, the expected output is 6/6. If the semantic comparison on the swapped case ever prints `diff=0.0`, something is wrong with the kernel or the fixtures, not with the expectations.
