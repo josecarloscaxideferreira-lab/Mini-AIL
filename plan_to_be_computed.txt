@@ -1,0 +1,568 @@
+The next step should be a controlled experiment, not another architecture discussion. Grok needs to test the **actual Mini-AIL implementation**, not just the standalone verifier prototype.
+
+The objective is to establish four things:
+
+1. Does the independent verifier correctly validate plans produced by the real planner?
+2. Are fused and unfused executions numerically equivalent?
+3. Are memory and workspace claims independently correct?
+4. Does the planner's cost model correspond to measured computational behaviour?
+
+Below is a test specification you can give Grok directly. It includes the experimental sequence, calculations, acceptance criteria and required evidence.
+
+# Mini-AIL: Native Planner Verification and Computational Validation
+
+## Mission
+
+Conduct an evidence-based validation of the Mini-AIL computational substrate.
+
+Do not redesign the architecture. Do not spend time debating theoretical possibilities. Work against the actual repository implementation.
+
+Repository:
+https://github.com/josecarloscaxideferreira-lab/Mini-AIL
+
+Primary files:
+- `mini_ail.py`
+- `test_mini_ail.py`
+- `mini_ail8.txt`
+
+The file `mini_ail8.txt` contains the independent verifier prototype, version 0.5. Its reported test result is 31/31 passing.
+
+That result does NOT yet establish that the verifier correctly validates plans produced by the actual Mini-AIL planner.
+
+Your task is to close that gap.
+
+---
+
+# PART 1 — Establish the baseline
+
+Before changing anything:
+
+1. Retrieve the current repository and record its commit hash.
+2. Inspect `mini_ail.py`, `test_mini_ail.py` and `mini_ail8.txt`.
+3. Identify the actual canonical graph schema.
+4. Identify the actual planner interface and execution interface.
+5. Identify existing test fixtures and known fusion budgets.
+6. Run the existing test suite without modifications.
+
+Record:
+
+- Python version.
+- NumPy version.
+- Operating system.
+- CPU model.
+- Number of available CPU cores.
+- Repository commit hash.
+- Existing test results.
+
+Do not assume that previous test results apply to the current commit.
+
+Deliverable: `baseline_report.md`.
+
+---
+
+# PART 2 — Integrate the independent verifier with the native planner
+
+## Objective
+
+Test the actual pipeline:
+
+Canonical graph → Native planner → Independent verifier → Execution.
+
+The verifier must inspect plans produced by:
+
+`mini_ail.plan(graph, budget=None)`
+
+It must not rely on the planner's own assertions to establish correctness.
+
+## 2.1 Test native plan generation
+
+Construct a small FFN graph using the actual repository DSL or graph-building interface.
+
+Generate:
+
+A. An ordinary, unfused plan.
+
+B. A fused plan.
+
+C. A fused and chunked plan, if the planner supports that combination.
+
+Do not assume a particular memory budget. First generate the unrestricted plan, inspect its peak activation memory, and then determine budgets that actually cause the planner to select alternative plans.
+
+Record for each plan:
+
+- Number of canonical graph nodes.
+- Number of execution steps.
+- Operations represented by each step.
+- Fusion status.
+- Chunk width.
+- Estimated FLOPs.
+- Estimated logical bytes.
+- Estimated peak activation memory.
+- Estimated workspace.
+- Total estimated memory.
+
+## 2.2 Verify canonical coverage
+
+Independently establish that every canonical operation is represented exactly once.
+
+For fused execution, verify that the fused operation represents the correct canonical subgraph.
+
+For the native `gated_matmul` fusion, establish coverage of:
+
+1. First matrix multiplication.
+2. Gate matrix multiplication.
+3. SiLU activation.
+4. Elementwise multiplication.
+5. Final matrix multiplication.
+
+Check:
+
+- No missing operations.
+- No duplicated operations.
+- No unrelated operations absorbed into fusion.
+- No internal fused node has an external consumer.
+- No graph output disappears during fusion.
+- Fusion arguments map to the correct canonical inputs.
+
+Do not trust a plan's own `covers` declaration. Derive coverage independently from the canonical graph and fusion pattern.
+
+## 2.3 Verify dependencies and shapes
+
+Test:
+
+- Topological ordering.
+- Input availability.
+- Output availability.
+- Argument identity.
+- Shape propagation.
+- Dtype propagation.
+- Graph output consistency.
+
+Inject deliberately corrupted plans:
+
+- Swap the up and gate weights.
+- Swap the final matrix multiplication input.
+- Remove an operation.
+- Duplicate an operation.
+- Introduce an invalid dependency.
+- Use an incorrect output shape.
+- Declare an incorrect dtype.
+- Fuse a pattern that does not match the canonical graph.
+
+Expected result: every invalid plan must be rejected, with a specific explanation.
+
+Deliverable: `native_verifier_report.md`.
+
+---
+
+# PART 3 — Numerical equivalence of execution plans
+
+This is a critical experiment.
+
+A verifier's internal reference implementation is not sufficient. Compare the actual Mini-AIL execution backend against the actual canonical execution path.
+
+## 3.1 Implement three execution cases
+
+For the same canonical graph and identical inputs:
+
+A. Canonical primitive execution.
+
+B. Native fused execution.
+
+C. Native fused and chunked execution.
+
+Use the repository's actual execution functions and kernels.
+
+## 3.2 Test multiple configurations
+
+Start with:
+
+- Batch sizes: 1, 2, 8, 16, 32.
+- Hidden dimensions: 128, 256, 512.
+- Intermediate dimensions: 256, 512, 1024.
+- Multiple chunk widths, including widths smaller than the intermediate dimension.
+
+Use valid dimensions and configurations supported by the implementation.
+
+If a configuration is unsupported, report it rather than silently skipping it.
+
+Run at least five independent random seeds per configuration.
+
+Use identical input tensors and weights for all execution variants within each trial.
+
+Test float32 first. Test other supported dtypes separately.
+
+## 3.3 Numerical calculations
+
+For every output tensor, calculate:
+
+Maximum absolute error:
+
+`max_abs = max(abs(reference - candidate))`
+
+Mean absolute error:
+
+`mean_abs = mean(abs(reference - candidate))`
+
+Maximum relative error:
+
+`max_rel = max(abs(reference - candidate) / max(abs(reference), epsilon))`
+
+Relative L2 error:
+
+`rel_L2 = norm(reference - candidate) / max(norm(reference), epsilon)`
+
+Also record:
+
+- Output shape.
+- NaN count.
+- Positive infinity count.
+- Negative infinity count.
+- Whether `numpy.allclose` passes.
+
+Initial float32 acceptance criteria:
+
+`allclose(rtol=1e-4, atol=1e-6)`
+
+This is a provisional numerical criterion, not a universal guarantee. Report all deviations, including cases where the criterion fails.
+
+Do not loosen tolerances after seeing the results.
+
+Important: different accumulation orders can produce different floating-point results. In particular, chunked matrix multiplication may change accumulation order.
+
+Do not mistake small numerical differences for structural invalidity. Report structural validity and numerical fidelity separately.
+
+Deliverable: `numerical_equivalence.csv` and `numerical_equivalence_report.md`.
+
+---
+
+# PART 4 — Independent memory verification
+
+The planner declares:
+
+- `out_bytes`
+- `workspace_bytes`
+- `peak_activation_bytes`
+- `chunk`
+
+These declarations must be independently checked.
+
+Do not simply compare them against the planner's own memory accounting functions.
+
+## 4.1 Reconstruct tensor lifetimes
+
+From the canonical graph and execution order, independently calculate:
+
+- Tensor creation.
+- Tensor size.
+- Last use.
+- Release eligibility.
+- Live activation memory after each step.
+- Peak live activation memory.
+
+For a tensor:
+
+`tensor_bytes = product(shape) * bytes_per_element`
+
+At each step:
+
+`live_memory = sum(bytes of live activations)`
+
+Calculate the maximum:
+
+`peak_activation_bytes = max(live_memory)`
+
+Make explicit whether inputs, outputs, temporary buffers and workspace are included or excluded.
+
+Use the same documented accounting convention throughout.
+
+## 4.2 Verify workspace
+
+For ordinary operations, independently derive expected workspace.
+
+For fused operations, derive workspace from the actual kernel's temporary allocations and chunk dimensions.
+
+Do not assume the planner's formula is correct merely because it appears in the source.
+
+For the native fused kernel, inspect the actual allocations in `_fused_kernel`.
+
+Compare the analytical workspace estimate against measured allocations.
+
+## 4.3 Fault injection
+
+Modify test plans to declare:
+
+- An incorrect output size.
+- An incorrect workspace size.
+- An incorrect peak memory value.
+- An incorrect chunk width.
+- A chunk width exceeding the valid dimension.
+
+The independent checker must reject invalid metadata.
+
+Deliverable: `memory_verification.csv` and `memory_verification_report.md`.
+
+---
+
+# PART 5 — Measure actual computational performance
+
+Correctness and performance are separate questions.
+
+A fused implementation can be numerically correct and still be slower.
+
+## 5.1 Benchmark the three execution paths
+
+Measure:
+
+A. Primitive execution.
+
+B. Fused execution.
+
+C. Fused and chunked execution.
+
+For every configuration, use:
+
+- Identical inputs.
+- Identical weights.
+- Identical numerical precision.
+- The same hardware.
+- The same thread configuration.
+
+Warm up before measuring.
+
+Use repeated measurements and report median, minimum and maximum.
+
+Use at least 30 timed repetitions per configuration after warm-up.
+
+Record the measurement method and timing units.
+
+Avoid including graph construction or planner execution in kernel timing unless measuring those costs separately.
+
+## 5.2 Calculate performance ratios
+
+For each configuration:
+
+`speedup = primitive_time / candidate_time`
+
+`latency_change_percent = 100 * (candidate_time / primitive_time - 1)`
+
+Interpretation:
+
+- Speedup greater than 1: candidate is faster.
+- Speedup equal to 1: equal measured latency.
+- Speedup below 1: candidate is slower.
+
+Report whether fusion or chunking improves performance.
+
+Do not claim improvement based solely on fewer execution steps or fewer theoretical FLOPs.
+
+## 5.3 Measure planning overhead separately
+
+Measure:
+
+- Graph construction time.
+- Planner execution time.
+- Verifier execution time.
+- Kernel execution time.
+
+This will establish whether planning and verification overhead is significant relative to execution.
+
+Deliverable: `performance_results.csv` and `performance_report.md`.
+
+---
+
+# PART 6 — Validate the analytical cost model
+
+Mini-AIL already has an analytical cost model.
+
+Do not invent a new model before testing the existing one.
+
+For every execution configuration, record:
+
+- Predicted FLOPs.
+- Predicted logical bytes.
+- Predicted peak activation memory.
+- Predicted workspace.
+- Measured execution time.
+- Measured memory behaviour, where available.
+
+## 6.1 FLOPs
+
+Independently calculate expected FLOPs for each operation.
+
+For a conventional matrix multiplication:
+
+`FLOPs = 2 * M * N * K`
+
+Use the operation-specific counting conventions already documented in Mini-AIL. Explicitly distinguish multiply-add counting from counting each multiplication and addition separately.
+
+Check fused and unfused plans against the same canonical computation.
+
+Fusion should not automatically reduce mathematical FLOPs. It may reduce intermediate memory traffic and execution overhead.
+
+## 6.2 Logical bytes
+
+Independently calculate the tensor reads and writes for each operation.
+
+For every operation, document:
+
+- Input bytes.
+- Output bytes.
+- Intermediate bytes.
+- Any additional workspace.
+
+Distinguish logical data movement from actual physical memory traffic.
+
+Do not present logical bytes as measured DRAM traffic.
+
+## 6.3 Cost-model errors
+
+For any quantity with a measurable reference:
+
+`absolute_error = abs(predicted - measured)`
+
+`relative_error = absolute_error / max(abs(measured), epsilon)`
+
+Report the error distribution across configurations.
+
+Where actual physical memory traffic cannot be measured, explicitly state that the result is analytical rather than empirical.
+
+Deliverable: `cost_model_validation.csv` and `cost_model_report.md`.
+
+---
+
+# PART 7 — Test planner decisions
+
+Once plan verification and cost accounting are established, evaluate the planner's choices.
+
+For each graph and resource budget:
+
+1. Generate all feasible candidate plans.
+2. Independently verify their legality.
+3. Calculate their analytical costs.
+4. Measure their actual execution time and memory behaviour.
+5. Compare the planner's chosen plan with the alternatives.
+
+Answer:
+
+- Does the planner select a valid plan?
+- Does it respect the memory budget?
+- Does it select the lowest predicted cost?
+- Does the lowest predicted cost correspond to the fastest measured execution?
+- Are there cases where a theoretically cheaper plan is slower?
+- Does chunking help only under memory pressure, or also improve performance?
+- Which hardware characteristics explain the differences?
+
+Do not assume the best plan is the one with the fewest operations.
+
+Deliverable: `planner_decision_report.md`.
+
+---
+
+# PART 8 — Final acceptance criteria
+
+The experiment is successful only if the following are independently demonstrated.
+
+| Test | Acceptance condition |
+|---|---|
+| Baseline | Existing repository tests pass |
+| Native integration | Actual planner output accepted by independent verifier |
+| Coverage | Every canonical operation represented exactly once |
+| Dependencies | Invalid execution orders rejected |
+| Fusion | Correct canonical pattern independently established |
+| Corruption | Deliberately invalid plans rejected |
+| Numerical fidelity | Results reported against predeclared tolerances |
+| Memory | Activation lifetime independently reconstructed |
+| Workspace | Fused workspace independently checked |
+| Metadata | Incorrect memory declarations rejected |
+| Performance | Actual execution times measured |
+| Cost model | Analytical estimates compared with measurements |
+| Planner selection | Chosen plan compared against valid alternatives |
+
+Do not conceal failed tests.
+
+A failure is a result, not a reason to alter the acceptance criteria.
+
+---
+
+# PART 9 — Required final report
+
+Produce:
+
+1. `baseline_report.md`
+2. `native_verifier_report.md`
+3. `numerical_equivalence.csv`
+4. `numerical_equivalence_report.md`
+5. `memory_verification.csv`
+6. `memory_verification_report.md`
+7. `performance_results.csv`
+8. `performance_report.md`
+9. `cost_model_validation.csv`
+10. `cost_model_report.md`
+11. `planner_decision_report.md`
+12. `FINAL_RESULTS.md`
+
+The final report must contain:
+
+- Repository commit hash.
+- Environment details.
+- Exact commands used.
+- Test counts.
+- Failed tests.
+- Numerical errors.
+- Memory discrepancies.
+- Performance measurements.
+- Cost-model errors.
+- Limitations.
+- Reproducibility instructions.
+
+Classify every conclusion as one of:
+
+- IMPLEMENTED
+- TESTED
+- MEASURED
+- VERIFIED
+- FAILED
+- NOT TESTED
+- PROPOSED
+
+Do not claim formal verification from empirical tests.
+
+Do not claim GPU performance if only CPU tests were conducted.
+
+Do not claim physical memory bandwidth from logical byte counts.
+
+Do not claim an optimization is faster unless measured.
+
+---
+
+# Final objective
+
+We want to know whether Mini-AIL can reliably preserve the meaning of a canonical computation while generating alternative execution plans that are independently verified, memory-accounted and evaluated.
+
+The central experiment is:
+
+ONE canonical graph  
+→ multiple execution plans  
+→ independent verification  
+→ independent resource accounting  
+→ execution  
+→ numerical comparison  
+→ performance measurement  
+→ cost-model evaluation.
+
+This is the next concrete milestone for Mini-AIL.
+
+Work directly on the code and produce reproducible evidence. Do not return only a theoretical review.
+
+## What I want Grok to return
+
+The most important result is not whether it reports a large number of passing tests. It is whether it can demonstrate this:
+
+**One canonical computation, two or more independently verified execution plans, equivalent numerical results, independently checked memory accounting, and measured performance differences.**
+
+That would move Mini-AIL from a promising graph-and-planner implementation towards a demonstrably trustworthy computational substrate.
+
+One important constraint: Grok should first report whether it can actually execute Python and access the repository. If it only has read access, it should return the code, commands and test harness for execution elsewhere—not pretend the experiments were run.
+
+Once Grok returns its results, we can audit the evidence and decide what belongs in the actual repository.
