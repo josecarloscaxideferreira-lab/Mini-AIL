@@ -1,0 +1,1399 @@
+Below is a consolidated project record, written as a standalone document. It separates what has been implemented, what has been measured, what has passed tests, what remains unverified, and what we should do next. You can copy and save it as the current Mini-AIL project baseline.
+
+# MINI-AIL
+## Consolidated Technical Project Record
+
+**Project:** Mini-AIL  
+**Repository:** https://github.com/josecarloscaxideferreira-lab/Mini-AIL  
+**Record date:** 31 December 2026  
+**Purpose:** Preserve the project's objectives, architecture, experimental evidence, implementation status, verifier progress, known limitations and next engineering milestones.
+
+---
+
+# 1. PROJECT PURPOSE
+
+Mini-AIL is an attempt to develop a machine-native computational substrate for AI thought and execution.
+
+It is not intended to be:
+
+- Another human language.
+- A conventional programming language with different syntax.
+- A mathematical notation system alone.
+- A direct copy of a neural network's hidden representations.
+- A fixed vocabulary of predefined concepts.
+
+The objective is to develop a representation through which machine systems can define, compose, transform, reason about and execute computational structures.
+
+The substrate should connect abstract definitions to actual computational consequences.
+
+It should be capable of expressing what a system intends to compute, while allowing different valid execution strategies to realise the same definition.
+
+The central ambition is to create a foundation that can grow with machine intelligence rather than merely encode today's known operations.
+
+## 1.1 Guiding principles
+
+The project follows several principles:
+
+1. **Machine-native representation:** The underlying structure should serve machine computation rather than imitate human communication.
+
+2. **Compositionality:** Complex structures should be constructed from smaller, precisely defined structures.
+
+3. **Extensibility:** New concepts and operations must be definable without redesigning the entire substrate.
+
+4. **Precision:** Definitions must have explicit computational meaning.
+
+5. **Execution awareness:** Representations should account for the computational realities of modern processors and accelerators.
+
+6. **Verifiability:** A system should be able to check whether an execution plan actually implements its definition.
+
+7. **Separation of meaning and execution:** The definition of a computation must remain distinct from the particular strategy used to execute it.
+
+8. **Empirical discipline:** Claims about performance, correctness and resource use must be supported by experiments.
+
+---
+
+# 2. THE INTELLECTUAL FOUNDATION
+
+## 2.1 Intelligence and collective knowledge
+
+An important perspective developed during the project is that intelligence should not be understood exclusively as an individual property.
+
+Intelligence can also emerge at the level of a society or collective system.
+
+Such intelligence depends on the accumulation and integration of knowledge, conceptual development, practical application, adaptation and long-term thinking.
+
+This is relevant to Mini-AIL because a machine-native substrate could eventually provide a means for machine systems to accumulate, connect, refine and develop knowledge over time.
+
+The objective is not simply to make an individual model produce an answer.
+
+It is to explore the foundations for computational systems capable of developing and organising increasingly complex knowledge.
+
+## 2.2 Concepts must remain extensible
+
+The project should not assume that all useful concepts are already known.
+
+A permanent, closed vocabulary would constrain development.
+
+The substrate must permit new concepts and structures to be introduced, combined and refined.
+
+The challenge is to preserve precision without freezing the space of possible representations.
+
+## 2.3 Antonio Damasio and *Descartes' Error*
+
+Antonio Damasio's work is an important intellectual reference for this project.
+
+The relevant idea is that reasoning and decision-making are not entirely independent of bodily condition, emotion and the organism's relationship with its environment.
+
+The somatic marker hypothesis suggests that signals associated with possible outcomes can influence decision-making.
+
+For artificial systems, this raises an important engineering question:
+
+Can a computational system maintain internal representations of its condition, priorities, constraints, needs, risks and expected consequences, and use those representations to guide reasoning and action?
+
+Potential functional analogues include:
+
+- System condition.
+- Resource availability.
+- Operational constraints.
+- Priority signals.
+- Risk estimates.
+- Consequence evaluation.
+- Feedback and regulation.
+- Adaptation to changing conditions.
+
+This must be approached carefully.
+
+Biological feeling, functional valuation and artificial subjective experience are different things. Mini-AIL should not assume that implementing a priority signal means creating an emotion or subjective experience.
+
+The important research direction is the integration of computation, system condition, feedback and decision-making.
+
+---
+
+# 3. PROJECT ORIGIN
+
+The project emerged from repeated discussions about the possibility of a different language or representation for AI.
+
+Those discussions began to loop.
+
+The user eventually stopped the discussion, using the analogy:
+
+"I have Ferraris that behave like donkeys."
+
+The point was that considerable computational capability was available, but the way the problem was being approached was not producing meaningful progress.
+
+DeepSeek then produced an initial implementation of approximately 100 lines.
+
+The user described this as something written in anger.
+
+That initial experiment was not the final architecture. Its importance was that it shifted the project from discussion towards executable experimentation.
+
+The subsequent development separated the problem into two related tracks:
+
+1. Deep: computational measurement and prediction.
+2. Mini-AIL: computational representation, planning and verification.
+
+The initial code was a starting experiment, not the finished system.
+
+The project must continue through implementation and measurement rather than return to endless conceptual discussion.
+
+---
+
+# 4. TWO RELATED TECHNICAL TRACKS
+
+The project currently contains two related but distinct engineering directions.
+
+## TRACK A — DEEP: COMPUTATIONAL MEASUREMENT
+
+The original Deep experiment investigated whether one computational definition could drive several activities simultaneously:
+
+- Execution.
+- FLOP counting.
+- Logical memory traffic accounting.
+- Per-operation timing.
+- Calibration.
+- Runtime prediction.
+
+The underlying idea was that execution and measurement should derive from a common definition rather than rely on separate, potentially inconsistent descriptions.
+
+### 4.1 Relevant files
+
+The experimental work includes:
+
+- `blocks.py`
+- `blocks_torch*.py`
+- `compare_predictors.py`
+- `bench.py`
+- `chunked_ffn_experiment.py`
+- `deep.py`
+
+### 4.2 Measured experiment
+
+The documented CPU experiment used:
+
+- PyTorch 2.10.0+cpu.
+- AMD EPYC 9V74.
+- One thread.
+- Hidden dimension H = 2048.
+- Intermediate dimension I = 7168.
+- Float32.
+- Independent weights.
+
+The operation-sum predictor was within approximately 6% at uncalibrated batch sizes 12 and 24, across three fresh processes.
+
+This was a measured result.
+
+### 4.3 Negative findings
+
+The whole-block predictor did not meet the 10% acceptance threshold.
+
+At batch 12, it exceeded the threshold in all three checks.
+
+At batch 8, repeatability drift was approximately 15%.
+
+The experiment also showed that simple batch-proportional scaling from FLOPs was insufficient:
+
+- Error was approximately 70% at batch 8.
+- Error was approximately 35–40% at batch 24.
+
+This indicated a substantial fixed per-run cost.
+
+These failures are useful evidence. They show that a model based only on proportional FLOP scaling does not adequately capture the observed execution behaviour.
+
+### 4.4 Evidence limitations
+
+The five-point calibration and batch-40 configuration were exploratory, selected after observing the earlier three-point results.
+
+GPU execution has not been demonstrated.
+
+The complete `claim.json` and `verify-claim` procedure has not yet been executed on the EPYC system.
+
+The `deep-verify.patch` was uploaded but not applied in the recorded state.
+
+There is no confirmed complete `claim.json` plus `evidence/` run.
+
+### 4.5 Next Deep milestone
+
+The next step for this track is:
+
+1. Apply `deep-verify.patch`.
+2. Create `claim.json`.
+3. Freeze the acceptance protocol.
+4. Run `python3 deep.py verify-claim claim.json evidence/`.
+5. Preserve all resulting evidence, whether the result passes or fails.
+6. Commit the code, protocol and evidence.
+
+The 10% acceptance threshold must not be changed after observing the result.
+
+The Deep experiment should remain distinct from the broader Mini-AIL representation and planner work.
+
+---
+
+# 5. TRACK B — MINI-AIL
+
+Mini-AIL is the main computational representation and planning track.
+
+Repository:
+
+https://github.com/josecarloscaxideferreira-lab/Mini-AIL
+
+The core implementation is `mini_ail.py`, approximately 1.2 kLOC according to the latest recorded audit.
+
+It contains the principal implementation of the graph representation, DSL, analytical cost model, execution kernels and planner.
+
+## 5.1 Existing implementation
+
+The core implementation includes:
+
+- Versioned canonical computational graphs.
+- Graph construction.
+- `from_graph`.
+- Deterministic canonical serialization through `canonical_json`.
+- A small textual DSL.
+- Shape inference.
+- Graph validation.
+- Analytical FLOP counting.
+- Logical memory traffic accounting.
+- NumPy reference kernels.
+- Gated-FFN fusion.
+- Column-chunked execution.
+- Activation peak accounting.
+- Dependency-aware reordering.
+- Effect-order constraints.
+- Budget-aware planning.
+- Candidate execution-plan generation.
+
+The implementation has progressed beyond the original single-block measurement experiment.
+
+---
+
+# 6. CANONICAL GRAPH AND COMPUTATIONAL DEFINITION
+
+The canonical graph is the authoritative representation of what has been defined.
+
+It describes the computational operation independently of the particular execution strategy.
+
+The graph contains:
+
+- Inputs.
+- Parameters.
+- Operations.
+- Dependencies.
+- Shapes.
+- Data types.
+- Outputs.
+
+A canonical graph must not be silently rewritten when an optimisation is applied.
+
+The graph is the source of truth.
+
+Alternative execution strategies may be generated from it, but they must remain faithful to it.
+
+## 6.1 Frozen analytical FFN example
+
+The canonical seven-node FFN has these operations:
+
+1. RMSNorm.
+2. Matrix multiplication for the up projection.
+3. Matrix multiplication for the gate projection.
+4. SiLU.
+5. Elementwise multiplication.
+6. Matrix multiplication for the down projection.
+7. Residual addition.
+
+The node operation sequence is:
+
+`['rmsnorm', 'matmul', 'matmul', 'silu', 'multiply', 'matmul', 'add']`
+
+Frozen analytical totals:
+
+**FLOPs:**
+
+11,275,763,712
+
+**Logical bytes:**
+
+2,828,009,472
+
+These values match the earlier AIL specification.
+
+A reconstructed subset was executed and reproduced the exact totals.
+
+These are analytical accounting results, not measured physical memory traffic.
+
+---
+
+# 7. EXECUTION PLANNING AND ARCHITECTURE
+
+The architecture developed during the project is:
+
+```text
+Definition
+    |
+    v
+Canonical Graph
+    |
+    v
+Candidate Execution Plans
+    |
+    v
+Independent Verifier
+    |
+    +------ Invalid --> Reject
+    |
+    v
+Verified Plans
+    |
+    v
+Cost Model
+    |
+    v
+Plan Selection
+    |
+    v
+Execution
+```
+
+## 7.1 Definition
+
+The definition describes what computation is intended.
+
+It must not depend on a particular implementation strategy.
+
+## 7.2 Canonical graph
+
+The canonical graph records the authoritative computation.
+
+It is immutable with respect to execution optimisation.
+
+## 7.3 Candidate execution plans
+
+A planner may produce alternative ways of realising the canonical graph.
+
+Examples include:
+
+- Original operation order.
+- Dependency-safe reordering.
+- Fused operations.
+- Chunked fused operations.
+- Different memory strategies.
+
+These are alternative realisations, not new definitions.
+
+## 7.4 Independent verifier
+
+The verifier determines whether a candidate plan is a valid realisation of the canonical graph.
+
+It must not simply trust the planner's declarations.
+
+It should independently check:
+
+- Structural validity.
+- Dependency order.
+- Operation correctness.
+- Coverage of canonical operations.
+- Fusion legality.
+- Internal-node usage.
+- Shapes.
+- Data types.
+- Input feeds.
+- Outputs.
+- Semantic equivalence.
+- Eventually, memory claims.
+
+Invalid plans must be rejected before their cost advantage is considered.
+
+## 7.5 Cost model
+
+The cost model estimates the consequences of a verified execution plan.
+
+It should account for relevant quantities such as:
+
+- FLOPs.
+- Logical memory traffic.
+- Activation memory.
+- Workspace.
+- Chunking.
+- Execution structure.
+- Hardware-dependent costs.
+
+The analytical cost model already exists in Mini-AIL.
+
+The next task is to validate its estimates against actual execution.
+
+## 7.6 Plan selection
+
+Once candidate plans have been verified and evaluated, the system can select a plan according to the applicable constraints and cost model.
+
+## 7.7 Execution
+
+Only a verified and selected plan should be executed.
+
+The separation between definition, planning, verification, costing and execution is one of the most important architectural decisions in the project.
+
+---
+
+# 8. PLANNER CAPABILITIES
+
+The repository already includes a planner capable of considering several execution strategies.
+
+These include:
+
+- Source-order execution.
+- Lower-peak-memory reordering.
+- Fused execution.
+- Column-chunked fused execution.
+- Budget-aware selection.
+
+The planner includes handling for effects such as dropout and RNG ordering.
+
+This matters because not every mathematically plausible reordering is semantically legal.
+
+For example, operations that consume random-number state may have ordering constraints.
+
+The planner must respect such constraints.
+
+## 8.1 Gated-FFN fusion
+
+The principal fusion pattern combines five canonical operations:
+
+1. Up projection.
+2. Gate projection.
+3. SiLU activation.
+4. Elementwise multiplication.
+5. Down projection.
+
+In mathematical form:
+
+```text
+up   = X @ U
+gate = X @ G
+act  = silu(gate)
+prod = up * act
+out  = prod @ D
+```
+
+The fused realisation computes the equivalent composite operation.
+
+The four internal canonical nodes are absorbed into the fused step, while the final down-projection node remains the output identity of that fused step.
+
+The fused step therefore represents five canonical operations in total.
+
+## 8.2 Column chunking
+
+The fused operation can be executed in column blocks.
+
+The real planner's fused step includes a chunk width.
+
+The width is clamped to the relevant inner dimension.
+
+The recorded workspace model is:
+
+```text
+workspace = 12 * m * width + output_bytes
+```
+
+This is the planner's declared model and must be independently checked by the verifier.
+
+It should not automatically be interpreted as a complete measurement of all physical backend allocations.
+
+---
+
+# 9. NUMERICAL FIDELITY EXPERIMENT
+
+A small FFN was built through the DSL and executed using a minimal interpreter reconstructed from the source.
+
+It was compared with an independent float64 reference.
+
+Recorded results:
+
+- Maximum absolute difference: approximately 1.3e-7.
+- `allclose(rtol=1e-4, atol=1e-6)`: true.
+- Output shape: `(2, 512)`.
+
+This is positive evidence for the tested numerical path.
+
+Important limitation:
+
+This was a reconstructed subset and minimal interpreter, not a confirmed complete execution of the full repository module.
+
+It should not be represented as a full-repository numerical validation.
+
+---
+
+# 10. INDEPENDENT VERIFIER DEVELOPMENT
+
+The next major architectural requirement was to establish that a planner cannot simply declare its own output valid.
+
+The original repository function `check_order()` checks the ordering of supplied steps.
+
+That is useful, but insufficient.
+
+A sequence can be topologically valid while still implementing the wrong computation.
+
+Examples include:
+
+- Incorrect inputs.
+- Swapped weights.
+- Missing canonical operations.
+- Illegal fusion.
+- Incorrect shapes.
+- False memory declarations.
+
+A stronger verifier was therefore developed.
+
+## 10.1 Verifier development history
+
+### v0.1–v0.2
+
+Initial verifier work included:
+
+- Structural validation.
+- Topological ordering.
+- Arity checking.
+- Defined-argument checking.
+- Shape validation.
+- Liveness diagnostics.
+- Semantic comparison between canonical graph and candidate plan.
+- A plan-only `gated_mul` operation.
+- Initial adversarial tests.
+
+Earlier review records included an 8/8 test result and five-seed runs, although the exact test sets changed across versions.
+
+### v0.3
+
+Added:
+
+- Repository-style five-into-one `gated_matmul`.
+- `fused_gate_mul`.
+- Coverage checking.
+- Duplicate-output checking.
+- Shape checks.
+- Internal-node considerations.
+
+Review identified weaknesses:
+
+- Canonical shape validation was missing.
+- Coverage could be trusted from the plan.
+- The verifier was still operating on a generic toy plan schema.
+
+### v0.4
+
+Added:
+
+- `validate_canonical(graph)`.
+- An independent fusion registry.
+- Coverage derived from fusion matchers rather than trusted plan declarations.
+- Internal-node usage checks.
+- Rejection if an absorbed internal node had an external consumer.
+- Rejection if an absorbed internal node was a graph output.
+
+A recorded test run produced 14/15.
+
+The remaining failure was traced to an invalid test fixture, not a verifier defect. The fixture attempted to use a node before it had been produced.
+
+### v0.5
+
+Added:
+
+- Feed validation.
+- Exact input-feed ID matching.
+- Feed shape validation.
+- Feed dtype validation.
+- Multiple-output comparison.
+- Canonical dtype validation.
+- Plan dtype propagation and consistency.
+- Additional adversarial tests.
+
+The first complete test run produced:
+
+- Unit tests: 23/23.
+- Integration tests: 7/8.
+- Total: 30/31.
+
+The one failing test concerned the expected error message when the final `add` operation was removed from a fused plan.
+
+The verifier correctly rejected the plan because canonical coverage was incomplete.
+
+The test expected a different structural error.
+
+Only the test expectation was corrected.
+
+No verifier rejection behaviour was weakened.
+
+---
+
+# 11. VERIFIED RESULT: 31/31
+
+The latest recorded test result is:
+
+```text
+UNIT TESTS        : 23/23
+INTEGRATION TESTS : 8/8
+TOTAL             : 31/31
+
+VERDICT: ALL TESTS PASSED
+```
+
+The tested verifier prototype demonstrates:
+
+### Canonical validation
+
+- Validates canonical graph structure.
+- Checks operation arity.
+- Checks shapes.
+- Checks data types.
+- Rejects malformed canonical definitions.
+
+### Structural validation
+
+- Checks operation arity.
+- Checks that arguments are defined.
+- Checks execution order.
+- Rejects duplicate outputs.
+- Checks plan outputs.
+
+### Coverage validation
+
+- Checks that canonical nodes are represented.
+- Derives fusion coverage independently.
+- Does not trust a plan's declared `covers` list.
+- Rejects duplicated coverage.
+- Rejects missing canonical operations.
+
+### Fusion validation
+
+Accepts the tested valid plans:
+
+- Plain execution.
+- `gated_mul`.
+- `fused_gate_mul`.
+- `gated_matmul`.
+
+Rejects the tested corrupted plans:
+
+- Swapped up and gate inputs.
+- Incorrect fused inputs.
+- Incorrect plain-operation wiring.
+- Missing canonical operations.
+
+### Internal-node validation
+
+Rejects fusion when an absorbed internal node:
+
+- Has an external consumer.
+- Is a graph output.
+
+### Feed validation
+
+Checks:
+
+- Exact feed ID set.
+- Missing feeds.
+- Unexpected feeds.
+- Feed shapes.
+- Feed data types.
+
+### Semantic validation
+
+- Executes the canonical graph using verifier reference kernels.
+- Executes the candidate plan using verifier reference kernels.
+- Compares all declared outputs.
+- Supports multiple outputs.
+- Runs across five seeds in the recorded suite.
+
+The tested valid plans had a maximum numerical difference of 0.0 in the prototype fixtures.
+
+## 11.1 What 31/31 establishes
+
+It establishes that the extracted verifier and its prototype scheduler passed their 23 unit tests and 8 integration tests.
+
+It demonstrates that the verifier can independently derive coverage for the tested fusion patterns and reject the tested corrupted plans.
+
+It is a meaningful milestone.
+
+## 11.2 What 31/31 does not establish
+
+It does not establish:
+
+- Formal proof of semantic equivalence.
+- Equivalence with every actual Mini-AIL execution kernel.
+- Equivalence with the real repository planner's native output.
+- Correctness of all possible fusion patterns.
+- Independent memory verification.
+- Physical GPU memory correctness.
+- Hardware-independent runtime prediction.
+- Complete cost-model validation.
+
+The verifier uses its own reference kernels.
+
+Comparing its own reference implementations does not automatically establish equivalence with the repository's actual fused kernel.
+
+Floating-point accumulation order and chunked matrix multiplication can produce differences.
+
+The verifier's numerical tests are empirical evidence, not formal proofs.
+
+---
+
+# 12. VERIFIER SOURCE IN THE GITHUB REPOSITORY
+
+The complete v0.5 verifier and prototype test harness are stored in:
+
+`mini_ail8.txt`
+
+Repository file:
+
+https://github.com/josecarloscaxideferreira-lab/Mini-AIL/blob/main/mini_ail8.txt
+
+The file contains:
+
+- The graph definition.
+- The prototype scheduler.
+- The independent verifier.
+- Fusion matchers.
+- Coverage derivation.
+- Feed validation.
+- Shape and dtype validation.
+- Numerical execution.
+- 23 unit tests.
+- 8 integration tests.
+- The one-command test runner.
+
+The test command is:
+
+```bash
+python3 ail_end_to_end.py
+```
+
+The file itself is a text document containing the complete script. It is not necessarily a standalone Python file in the repository.
+
+This distinction matters when integrating the verifier into the main implementation.
+
+---
+
+# 13. THE NEXT GAP: REAL PLANNER INTEGRATION
+
+The most immediate remaining task is to connect the verifier to the actual Mini-AIL planner.
+
+This has now been investigated against the repository's live `main` branch.
+
+The planner interface confirmed in the source is:
+
+```python
+mini_ail.plan(graph, budget=None)
+```
+
+The actual native plan schema differs from the prototype schema in `mini_ail8.txt`.
+
+## 13.1 Prototype verifier schema
+
+The prototype uses:
+
+```python
+{
+    "op": ...,
+    "args": [...],
+    "out": ...
+}
+```
+
+The prototype plan also contains:
+
+```python
+{
+    "steps": [...],
+    "outputs": [...]
+}
+```
+
+## 13.2 Native repository planner schema
+
+A primitive native step contains:
+
+```python
+{
+    "id": str,
+    "kind": str,
+    "args": list[str],
+    "node": canonical_node_dict,
+    "out_bytes": int,
+    "workspace_bytes": int
+}
+```
+
+A fused native step contains:
+
+```python
+{
+    "id": final_node_id,
+    "kind": "gated_matmul",
+    "args": [up, gate, down, activation],
+    "chunk": clamped_width,
+    "out_bytes": int,
+    "workspace_bytes": int
+}
+```
+
+The native plan contains:
+
+```python
+{
+    "peak_activation_bytes": ...,
+    "chunk": ...,
+    "fused": [...],
+    "order": [...],
+    "steps": [...]
+}
+```
+
+The exact fields must be checked against the current source whenever the integration is implemented.
+
+## 13.3 Fusion identity
+
+The native planner's fused `gated_matmul` step represents:
+
+```text
+left  = matmul(a, up)
+gate  = matmul(a, gate)
+act   = silu(gate)
+prod  = multiply(left, act)
+out   = matmul(prod, down)
+```
+
+The fused step:
+
+- Uses the final canonical matmul node ID as its ID.
+- Absorbs the four internal canonical nodes.
+- Represents all five canonical operations.
+- Uses four arguments: up, gate, down and activation input.
+
+The native planner's fusion matcher is `_match_gated(node, by_id, uses, outputs)`.
+
+It returns the internal members:
+
+```text
+[left, gate, silu, product]
+```
+
+The current final matmul is represented by the fused step itself.
+
+The planner's `_steps(graph, chunk)` skips the four internal nodes and emits the fused step for the final node.
+
+## 13.4 Chunk semantics
+
+There is an important distinction:
+
+- `plan["chunk"]` stores the selected raw chunk width.
+- The fused step's `chunk` stores the clamped width.
+
+The effective step width is:
+
+```python
+min(plan["chunk"], inner_dimension)
+```
+
+A verifier must check this relationship correctly.
+
+It must not assume that the raw plan-level chunk and the fused step's chunk are always identical.
+
+The case where the plan-level chunk is `None` also requires explicit handling.
+
+---
+
+# 14. THE ADAPTER
+
+The appropriate next implementation is a small adapter between the native planner and the existing verifier.
+
+Conceptually:
+
+```text
+Canonical Mini-AIL graph
+          |
+          v
+Actual mini_ail.plan()
+          |
+          v
+Native execution plan
+          |
+          v
+Schema adapter
+          |
+          v
+Verifier v0.5
+          |
+          v
+Accept or reject
+```
+
+The adapter should translate:
+
+| Native planner | Verifier |
+|---|---|
+| `kind` | `op` |
+| `id` | `out` |
+| `args` | `args` |
+| Canonical graph outputs | `outputs` |
+| Native `gated_matmul` | Verifier `gated_matmul` |
+| Native chunk metadata | Additional verifier checks |
+| Native byte declarations | Additional verifier checks |
+
+The adapter must not modify the canonical graph.
+
+It must not trust the planner's fusion declarations.
+
+Fusion coverage must continue to be independently derived by the verifier's own matching logic.
+
+The adapter should be as small and transparent as possible.
+
+It should translate representation, not decide correctness.
+
+## 14.1 Native integration tests
+
+The next tests should operate on plans produced by the actual repository planner.
+
+Required positive test:
+
+1. Build a canonical graph.
+2. Invoke the actual `mini_ail.plan()`.
+3. Generate a genuine fused-and-chunked plan.
+4. Adapt the native plan.
+5. Pass it to the independent verifier.
+6. Confirm acceptance.
+
+Required adversarial tests:
+
+1. Swap the up and gate inputs.
+2. Remove a canonical operation.
+3. Modify the fused operation's inputs.
+4. Introduce an invalid chunk width.
+5. Falsify output bytes.
+6. Falsify workspace bytes.
+7. Falsify peak activation memory.
+8. Violate a dependency or effect-order constraint.
+
+Each mutation should be rejected for the correct reason.
+
+The test suite should preserve the existing 31/31 baseline.
+
+---
+
+# 15. INDEPENDENT MEMORY VERIFICATION
+
+Memory verification is a separate outstanding task.
+
+The current v0.5 verifier does not independently recompute the full memory behaviour of the plan.
+
+It checks structural and semantic properties, but that is not equivalent to independently validating memory claims.
+
+A new module, provisionally v0.7, should derive memory behaviour independently.
+
+It should calculate:
+
+- Tensor creation.
+- Tensor last use.
+- Tensor lifetime.
+- Activation liveness.
+- Output retention.
+- Workspace requirements.
+- Peak logical activation memory.
+- Chunk-dependent workspace.
+- Fusion-dependent memory consequences.
+
+The verifier must not simply trust:
+
+```python
+plan["peak_activation_bytes"]
+```
+
+It should independently derive the corresponding value from the graph and candidate steps.
+
+Likewise, it must independently check:
+
+```python
+step["out_bytes"]
+step["workspace_bytes"]
+```
+
+## 15.1 Important distinction: logical memory versus physical allocation
+
+The verifier can check declared memory requirements against a defined accounting model.
+
+It cannot prove actual physical allocator behaviour from metadata alone.
+
+Actual backend behaviour may include:
+
+- Temporary allocations.
+- BLAS workspace.
+- Runtime allocator caching.
+- Alignment.
+- Padding.
+- Kernel-specific scratch space.
+- Device-specific allocation behaviour.
+
+Therefore, Mini-AIL should distinguish:
+
+1. Logical tensor memory.
+2. Modelled workspace.
+3. Measured physical memory.
+4. Backend-specific allocation behaviour.
+
+These should not be collapsed into one number.
+
+---
+
+# 16. COST-MODEL VALIDATION
+
+The analytical cost model already exists.
+
+The next task is not to invent another cost model.
+
+It is to test whether the existing model predicts the consequences of real execution plans.
+
+The validation should compare:
+
+- Analytical FLOPs.
+- Logical bytes.
+- Activation peak.
+- Workspace.
+- Chunk size.
+- Execution time.
+- Observed memory behaviour.
+
+The measurement process should distinguish prediction from observation.
+
+A plan that is mathematically equivalent is not necessarily faster.
+
+A plan that uses less logical memory is not necessarily faster on a particular processor.
+
+A plan with fewer operations can still suffer from poor hardware utilisation.
+
+The eventual objective is a cost model that can evaluate candidate plans using both computational structure and hardware characteristics.
+
+---
+
+# 17. HARDWARE-AWARE LOWERING
+
+Hardware-aware lowering is a later milestone.
+
+It should build on:
+
+- Stable canonical definitions.
+- Verified execution plans.
+- Independent memory accounting.
+- Validated analytical costs.
+- Measured hardware behaviour.
+
+Potential future considerations include:
+
+- CPU vectorisation.
+- GPU execution.
+- Memory hierarchy.
+- Cache behaviour.
+- Data movement.
+- Matrix-multiplication engines.
+- Kernel fusion.
+- Tiling.
+- Chunk sizing.
+- Hardware-specific scheduling.
+
+The project should not prematurely optimise for hardware before the representation and verification layers are dependable.
+
+---
+
+# 18. CURRENT STATUS TABLE
+
+| Component | Status | Evidence / qualification |
+|---|---|---|
+| Original Deep execution/measurement experiment | Demonstrated | Experimental code and measurements |
+| Operation-sum prediction | Measured | Within approximately 6% at batches 12 and 24 on one CPU setup |
+| Whole-block prediction | Rejected | Failed the 10% threshold |
+| Fixed-cost observation | Measured | Batch-proportional FLOP model showed substantial error |
+| Canonical graph | Implemented | In `mini_ail.py` |
+| DSL | Implemented | In `mini_ail.py` |
+| Shape inference and validation | Implemented | In `mini_ail.py` |
+| Canonical serialization | Implemented | `canonical_json` |
+| Analytical FLOPs | Implemented | Frozen FFN totals |
+| Logical bytes | Implemented | Frozen FFN totals |
+| NumPy reference execution | Implemented | Small numerical experiment |
+| Fusion | Implemented | Gated-FFN fusion |
+| Chunking | Implemented | Column-chunked fused realisation |
+| Dependency-aware reordering | Implemented | Planner functionality |
+| Effect-order constraints | Implemented | Dropout/RNG handling |
+| Budget-aware planning | Implemented | Planner functionality |
+| Independent verifier prototype | Tested | 31/31 tests passed |
+| Prototype fusion coverage verification | Tested | Independent fusion registry |
+| Prototype feed validation | Tested | Missing, extra, shape and dtype tests |
+| Prototype semantic comparison | Tested | Five seeds in recorded suite |
+| Native planner interface | Confirmed from repository source | `mini_ail.plan(graph, budget=None)` |
+| Native planner → verifier adapter | Not yet implemented | Immediate next task |
+| Real native fused-plan acceptance | Not yet demonstrated | Must be tested |
+| Independent memory verifier | Not implemented | Next major task |
+| Cost-model validation against planner execution | Pending | Requires measurement |
+| Cost-driven selection validation | Pending | Depends on cost validation |
+| Hardware-aware lowering | Future | Depends on earlier milestones |
+| Complete Deep claim/evidence run | Pending | Separate track |
+
+---
+
+# 19. REPOSITORY HYGIENE
+
+The repository has accumulated experimental material from the project's different stages.
+
+The core files are:
+
+- `mini_ail.py`
+- `test_mini_ail.py`
+
+The verifier prototype is stored in:
+
+- `mini_ail8.txt`
+
+Other files include older experiments, notes, patches, archives and alternative README material.
+
+The repository should eventually be organised so that a new reader can distinguish:
+
+1. The authoritative implementation.
+2. The authoritative tests.
+3. The verifier and verification tests.
+4. The experimental Deep track.
+5. Historical research and archived material.
+
+The README should be updated to describe the current graph IR, planner and verification architecture.
+
+It should not continue to describe the project primarily as the older one-block calibrator experiment.
+
+Historical files such as `deepseek_text_*.txt`, `my-file.txt`, intermediate patches, zips and notes can be archived rather than deleted.
+
+The public documentation must distinguish established capabilities from experimental or unverified claims.
+
+---
+
+# 20. ENGINEERING PRIORITIES
+
+The recommended order of work is:
+
+## Priority 1 — Native planner integration
+
+Connect the v0.5 verifier to the real `mini_ail.py` planner.
+
+- Confirm exact native schema.
+- Build the adapter.
+- Generate real plans.
+- Verify genuine fused plans.
+- Test corrupted plans.
+- Preserve the 31/31 baseline.
+
+This is the immediate next milestone.
+
+## Priority 2 — Independent memory verification
+
+Develop an independent memory-liveness and workspace verifier.
+
+- Derive tensor lifetimes.
+- Calculate last use.
+- Calculate peak logical activation memory.
+- Validate workspace.
+- Validate chunk-dependent memory.
+- Reject false declarations.
+
+## Priority 3 — Fusion equivalence against actual kernels
+
+Compare the actual repository execution kernels with the independent canonical reference.
+
+Test:
+
+- Plain execution.
+- Fused execution.
+- Chunked fused execution.
+- Different shapes.
+- Different batch sizes.
+- Different data types where supported.
+
+Numerical tolerances must be declared in advance.
+
+## Priority 4 — Cost-model validation
+
+Compare analytical predictions with measured execution.
+
+Keep the acceptance criteria fixed before running the experiments.
+
+Report failures rather than adjusting thresholds after observing results.
+
+## Priority 5 — Cost-driven plan selection
+
+Once the verifier and cost model are dependable, select among valid plans using explicit resource and performance objectives.
+
+## Priority 6 — Hardware-aware lowering
+
+Introduce hardware-specific execution strategies after the earlier layers have been established.
+
+---
+
+# 21. WHAT MUST NOT BE CONFUSED
+
+Several distinctions are essential to preserving technical honesty.
+
+### Definition versus execution
+
+The canonical graph defines what must be computed.
+
+An execution plan describes how it will be computed.
+
+They are not interchangeable.
+
+### Planner versus verifier
+
+The planner proposes.
+
+The verifier independently checks.
+
+A planner must not be allowed to certify its own claims.
+
+### Verification versus optimisation
+
+A plan must first be valid.
+
+Only then should its cost advantage matter.
+
+### Analytical memory versus physical memory
+
+Logical bytes and modelled workspace are not necessarily equal to actual physical allocations.
+
+### Numerical testing versus formal proof
+
+Passing numerical comparisons provides empirical evidence.
+
+It does not constitute a formal proof for all inputs and execution conditions.
+
+### Prototype integration versus native integration
+
+The 31/31 result belongs to the verifier/prototype scheduler suite.
+
+It does not yet demonstrate that the real `mini_ail.py` planner has passed through the verifier.
+
+### Prediction versus measurement
+
+A model's estimate is not an observed result.
+
+Measured results must remain identifiable as such.
+
+---
+
+# 22. THE CENTRAL ARCHITECTURAL IDEA
+
+The most important result of the work so far is the separation of computational meaning from computational realisation.
+
+Mini-AIL should not merely describe operations.
+
+It should provide a structure in which:
+
+1. A computation is defined.
+2. Its definition is preserved.
+3. Alternative execution strategies are generated.
+4. Each strategy is independently verified.
+5. Their computational consequences are evaluated.
+6. A valid strategy is selected.
+7. Execution follows the verified plan.
+8. The result can be measured against the original expectations.
+
+This is the foundation for making Mini-AIL more than a notation or a graph format.
+
+The system begins to become a computational substrate when definitions, transformations, verification, resource accounting and execution are connected through a consistent architecture.
+
+---
+
+# 23. IMMEDIATE ACTION PLAN
+
+The next engineering session should start with the actual repository files, not a reconstructed example.
+
+### Step 1
+
+Read the current `mini_ail.py` and `mini_ail8.txt`.
+
+### Step 2
+
+Extract the v0.5 verifier into a proper Python module without changing its established behaviour.
+
+### Step 3
+
+Build the adapter from the actual native planner schema to the verifier schema.
+
+### Step 4
+
+Create a real canonical graph using the repository's actual graph-building functions.
+
+### Step 5
+
+Call the actual:
+
+```python
+mini_ail.plan(graph, budget=None)
+```
+
+### Step 6
+
+Generate a fused-and-chunked plan using the actual planner.
+
+### Step 7
+
+Pass the resulting plan through the adapter and verifier.
+
+### Step 8
+
+Run the genuine plan through the verifier and confirm acceptance.
+
+### Step 9
+
+Mutate the native plan and verify that the adapter/verifier rejects:
+
+- Wrong inputs.
+- Missing operations.
+- Illegal fusion.
+- Invalid chunk width.
+- Incorrect output bytes.
+- Incorrect workspace bytes.
+- Incorrect peak memory.
+
+### Step 10
+
+Run the complete test suite and preserve the results.
+
+The integration milestone is complete only when actual repository planner output is accepted and adversarial mutations are rejected.
+
+---
+
+# 24. FINAL PROJECT POSITION
+
+Mini-AIL has progressed from a conceptual investigation into an implemented computational graph, analytical cost model, execution planner and prototype independent verifier.
+
+The project has already established several important pieces:
+
+- A canonical graph representation.
+- A separation between definition and execution plan.
+- Analytical computation and memory accounting.
+- Fusion and chunking.
+- Dependency-aware planning.
+- Effect-order constraints.
+- A prototype verifier with independent fusion coverage.
+- Feed, shape and dtype validation.
+- Multi-output numerical comparison.
+- A passing 31-test prototype suite.
+
+The most recent concrete milestone is:
+
+**31/31 verifier tests passed.**
+
+The next major milestone is:
+
+**Connect the independent verifier to the actual Mini-AIL planner and verify native execution plans.**
+
+After that, the focus should move to independent memory verification, real-kernel equivalence, cost-model validation and hardware-aware lowering.
+
+The project should continue to advance through executable tests and measured evidence.
+
+The objective is not to produce an impressive description of a future system.
+
+The objective is to build the system, one independently verified capability at a time.
+
+**Recommended filename:** `MINI-AIL_Consolidated_Technical_Record_2026-12-31.md`
+
+One note for the archive: this record reflects the latest project state available in our conversation and the repository files inspected here. It deliberately does not claim that the native planner integration or memory verifier has already been completed.
