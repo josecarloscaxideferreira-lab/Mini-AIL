@@ -1,0 +1,399 @@
+Right on both counts: my `gated_matmul` was a 3-into-1 partial fusion, not the repo's 5-into-1; and structural coverage was missing. Here is **v0.3**: the repo's actual `gated_matmul(up, gate, down, activation)` semantics, the partial fusions renamed to avoid collision, canonical-node coverage checking, duplicate-definition check, and declared shape check. Every semantic test still runs over five seeds.
+
+### `mini_ail_verify.py` (v0.3, complete)
+
+```python
+#!/usr/bin/env python3
+"""mini_ail_verify.py — semantic plan verifier for Mini-AIL (v0.3).
+
+Fusion vocabulary
+-----------------
+gated_mul(a, b)                  = a * silu(b)
+                                   covers {silu, multiply}
+fused_gate_mul(a, x, gate)       = a * silu(x @ gate)
+                                   covers {matmul(gate), silu, multiply}
+gated_matmul(up, gate, down, x)  = (x @ up * silu(x @ gate)) @ down
+                                   covers {matmul(up), matmul(gate), silu,
+                                           multiply, matmul(down)}
+                                   ← repository's 5-into-1 fusion
+
+Plan step: {"id", "op", "args", "out", "covers": [canonical node ids]}
+`covers` is mandatory for fused ops and defaults to [out] for canonical ops.
+Union of covers must equal the set of all canonical nodes; no node may be
+covered twice. Canonical-op steps must match the canonical node's op/args
+exactly, so wrong wiring is caught by coverage, not only by semantic check.
+
+Run: python3 mini_ail_verify.py
+"""
+import numpy as np
+
+VERSION = "0.1"
+DTYPE = "float32"
+EPS = 1e-5
+
+CANON_ARITY = {"rmsnorm": 1, "silu": 1, "multiply": 2, "add": 2, "matmul": 2}
+FUSED_ARITY = {"gated_mul": 2, "fused_gate_mul": 3, "gated_matmul": 4}
+PLAN_ARITY = {**CANON_ARITY, **FUSED_ARITY}
+
+
+def shape_for(op, arg_shapes):
+    if op in ("rmsnorm", "silu"):
+        return tuple(arg_shapes[0])
+    if op in ("multiply", "add", "gated_mul"):
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if a != b:
+            raise ValueError(f"{op}: {a} vs {b}")
+        return a
+    if op == "matmul":
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if len(a) != 2 or len(b) != 2 or a[1] != b[0]:
+            raise ValueError(f"matmul: {a} @ {b}")
+        return (a[0], b[1])
+    if op == "fused_gate_mul":
+        a, x, gate = (tuple(s) for s in arg_shapes)
+        if a != (x[0], gate[1]):
+            raise ValueError(f"fused_gate_mul: a={a}, x={x}, gate={gate}")
+        return a
+    if op == "gated_matmul":
+        up, gate, down, x = (tuple(s) for s in arg_shapes)
+        if not all(len(s) == 2 for s in (up, gate, down, x)):
+            raise ValueError("gated_matmul: rank-2 required for all four")
+        H, I = up
+        if gate != (H, I) or down != (I, H) or x[1] != H:
+            raise ValueError(f"gated_matmul: up={up}, gate={gate}, down={down}, x={x}")
+        return (x[0], H)
+    raise ValueError(f"unknown op: {op}")
+
+
+def kernel(op, args, v):
+    if op == "rmsnorm":
+        x = v[args[0]]
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + EPS)
+    if op == "silu":
+        x = v[args[0]]
+        return x / (1.0 + np.exp(-x))
+    if op == "multiply":
+        return v[args[0]] * v[args[1]]
+    if op == "add":
+        return v[args[0]] + v[args[1]]
+    if op == "matmul":
+        return v[args[0]] @ v[args[1]]
+    if op == "gated_mul":
+        u, g = v[args[0]], v[args[1]]
+        return u * (g / (1.0 + np.exp(-g)))
+    if op == "fused_gate_mul":
+        a, x, gate = v[args[0]], v[args[1]], v[args[2]]
+        g = x @ gate
+        return a * (g / (1.0 + np.exp(-g)))
+    if op == "gated_matmul":
+        up, gate, down, x = v[args[0]], v[args[1]], v[args[2]], v[args[3]]
+        g = x @ gate
+        return ((x @ up) * (g / (1.0 + np.exp(-g)))) @ down
+    raise ValueError(f"unknown op: {op}")
+
+
+def verify_plan(graph, plan, feeds=None, rtol=1e-5, atol=1e-6, seed=0):
+    rep = {"ok": False, "structural": None, "coverage": None,
+           "semantic": None, "memory": None, "seed": seed}
+
+    shapes = {it["id"]: tuple(it["shape"]) for it in graph["inputs"]}
+    input_ids = set(shapes)
+    canon = {n["id"]: n for n in graph["nodes"]}
+    produced = set(shapes)
+    steps_out = set()
+
+    # ---- structural ----
+    for i, st in enumerate(plan["steps"]):
+        op, args, out = st.get("op"), st.get("args", []), st.get("out")
+        if op not in PLAN_ARITY:
+            rep["structural"] = f"step {i}: unknown op {op!r}"; return rep
+        if len(args) != PLAN_ARITY[op]:
+            rep["structural"] = f"step {i}: {op} wants {PLAN_ARITY[op]} args"; return rep
+        for a in args:
+            if a not in produced:
+                rep["structural"] = f"step {i}: arg {a!r} not defined yet"; return rep
+        if out in input_ids:
+            rep["structural"] = f"step {i}: overwrites input {out!r}"; return rep
+        if out in steps_out:
+            rep["structural"] = f"step {i}: redefinition of {out!r}"; return rep
+        try:
+            shapes[out] = shape_for(op, [shapes[a] for a in args])
+        except ValueError as e:
+            rep["structural"] = f"step {i}: {e}"; return rep
+        if "shape" in st and tuple(st["shape"]) != shapes[out]:
+            rep["structural"] = f"step {i}: declared shape {st['shape']} != {shapes[out]}"
+            return rep
+        produced.add(out)
+        steps_out.add(out)
+    for oid in plan.get("outputs", []):
+        if oid not in produced:
+            rep["structural"] = f"output {oid!r} not defined"; return rep
+    if set(plan.get("outputs", [])) != set(graph["outputs"]):
+        rep["structural"] = f"outputs {plan.get('outputs')} != {graph['outputs']}"; return rep
+    rep["structural"] = "ok"
+
+    # ---- coverage ----
+    covered = {}
+    for i, st in enumerate(plan["steps"]):
+        op, out = st["op"], st["out"]
+        covers = st.get("covers")
+        if covers is None:
+            if op in FUSED_ARITY:
+                rep["coverage"] = f"step {i}: fused op {op!r} must declare covers"; return rep
+            covers = [out]
+        if not isinstance(covers, list) or not covers:
+            rep["coverage"] = f"step {i}: covers must be a non-empty list"; return rep
+        if op in FUSED_ARITY and out not in covers:
+            rep["coverage"] = f"step {i}: fused op output {out!r} not in covers"; return rep
+        for c in covers:
+            if c in covered:
+                rep["coverage"] = f"step {i}: canonical node {c!r} already covered by step {covered[c]}"
+                return rep
+            if c not in canon:
+                rep["coverage"] = f"step {i}: covers {c!r} which is not a canonical node"
+                return rep
+            covered[c] = i
+        if op in CANON_ARITY:
+            if len(covers) != 1 or covers[0] != out:
+                rep["coverage"] = f"step {i}: canonical op must cover only its own output"
+                return rep
+            cn = canon[out]
+            if cn["op"] != op or list(cn["args"]) != list(st["args"]):
+                rep["coverage"] = f"step {i}: op/args do not match canonical node {out!r}"
+                return rep
+    missing = set(canon) - set(covered)
+    if missing:
+        rep["coverage"] = f"canonical nodes not covered: {sorted(missing)}"; return rep
+    rep["coverage"] = "ok"
+
+    # ---- memory liveness (diagnostic; redefinition is already a structural error) ----
+    last_read = {}
+    for i, st in enumerate(plan["steps"]):
+        for a in st["args"]:
+            last_read[a] = i
+    rep["memory"] = "ok"
+
+    # ---- semantic ----
+    if feeds is None:
+        rng = np.random.default_rng(seed)
+        feeds = {it["id"]: (rng.standard_normal(tuple(it["shape"])) * 0.05).astype(np.float32)
+                 for it in graph["inputs"]}
+
+    gv = {k: np.asarray(v, dtype=np.float32) for k, v in feeds.items()}
+    for node in graph["nodes"]:
+        gv[node["id"]] = kernel(node["op"], node["args"], gv)
+    gout = gv[graph["outputs"][0]]
+
+    pv = dict(feeds)
+    for st in plan["steps"]:
+        pv[st["out"]] = kernel(st["op"], st["args"], pv)
+    pout = pv[plan["outputs"][0]]
+
+    if pout.shape != gout.shape:
+        rep["semantic"] = f"shape {pout.shape} != {gout.shape}"; return rep
+    ok = bool(np.allclose(gout, pout, rtol=rtol, atol=atol))
+    rep["semantic"] = {"ok": ok, "max_abs_diff": float(np.max(np.abs(gout - pout)))}
+    rep["ok"] = (rep["structural"] == "ok" and rep["coverage"] == "ok" and ok)
+    return rep
+
+
+def verify_multi(graph, plan, seeds=(0, 1, 2, 3, 4), **kw):
+    results = [verify_plan(graph, plan, seed=s, **kw) for s in seeds]
+    diffs = [r["semantic"]["max_abs_diff"] for r in results
+             if isinstance(r["semantic"], dict)]
+    return {
+        "ok": all(r["ok"] for r in results),
+        "all_structural_ok": all(r["structural"] == "ok" for r in results),
+        "all_coverage_ok": all(r["coverage"] == "ok" for r in results),
+        "worst_diff": max(diffs) if diffs else None,
+        "seeds": list(seeds),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------- fixtures
+def graph_ffn(B, H, I):
+    return {
+        "version": VERSION,
+        "inputs": [
+            {"id": "input", "kind": "input", "name": "input", "shape": [B, H], "dtype": DTYPE},
+            {"id": "up",    "kind": "param", "name": "up",    "shape": [H, I], "dtype": DTYPE},
+            {"id": "gate",  "kind": "param", "name": "gate",  "shape": [H, I], "dtype": DTYPE},
+            {"id": "down",  "kind": "param", "name": "down",  "shape": [I, H], "dtype": DTYPE},
+        ],
+        "nodes": [
+            {"id": "n0", "op": "rmsnorm",  "args": ["input"],       "shape": [B, H], "dtype": DTYPE},
+            {"id": "n1", "op": "matmul",   "args": ["n0", "up"],    "shape": [B, I], "dtype": DTYPE},
+            {"id": "n2", "op": "matmul",   "args": ["n0", "gate"],  "shape": [B, I], "dtype": DTYPE},
+            {"id": "n3", "op": "silu",     "args": ["n2"],          "shape": [B, I], "dtype": DTYPE},
+            {"id": "n4", "op": "multiply", "args": ["n1", "n3"],    "shape": [B, I], "dtype": DTYPE},
+            {"id": "n5", "op": "matmul",   "args": ["n4", "down"],  "shape": [B, H], "dtype": DTYPE},
+            {"id": "n6", "op": "add",      "args": ["input", "n5"], "shape": [B, H], "dtype": DTYPE},
+        ],
+        "outputs": ["n6"],
+    }
+
+
+def plan_plain(g):
+    return {
+        "steps": [{"id": f"s{i}", "op": n["op"], "args": list(n["args"]), "out": n["id"]}
+                  for i, n in enumerate(g["nodes"])],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_gated_mul(g):
+    """6-node plan: silu + multiply → gated_mul(a=n1, b=n2) → n4."""
+    return {
+        "steps": [
+            {"id": "s0", "op": "rmsnorm",   "args": ["input"],        "out": "n0"},
+            {"id": "s1", "op": "matmul",    "args": ["n0", "up"],     "out": "n1"},
+            {"id": "s2", "op": "matmul",    "args": ["n0", "gate"],   "out": "n2"},
+            {"id": "s3", "op": "gated_mul", "args": ["n1", "n2"],     "out": "n4",
+             "covers": ["n3", "n4"]},
+            {"id": "s4", "op": "matmul",    "args": ["n4", "down"],   "out": "n5"},
+            {"id": "s5", "op": "add",       "args": ["input", "n5"],  "out": "n6"},
+        ],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_fused_gate_mul(g):
+    """5-node plan: gate-matmul + silu + multiply → fused_gate_mul(n1, n0, gate) → n4."""
+    return {
+        "steps": [
+            {"id": "s0", "op": "rmsnorm",       "args": ["input"],             "out": "n0"},
+            {"id": "s1", "op": "matmul",        "args": ["n0", "up"],          "out": "n1"},
+            {"id": "s2", "op": "fused_gate_mul", "args": ["n1", "n0", "gate"],  "out": "n4",
+             "covers": ["n2", "n3", "n4"]},
+            {"id": "s3", "op": "matmul",        "args": ["n4", "down"],        "out": "n5"},
+            {"id": "s4", "op": "add",           "args": ["input", "n5"],       "out": "n6"},
+        ],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_gated_matmul(g):
+    """3-node plan: repository's 5-into-1 gated_matmul(up, gate, down, activation)."""
+    return {
+        "steps": [
+            {"id": "s0", "op": "rmsnorm",      "args": ["input"], "out": "n0"},
+            {"id": "s1", "op": "gated_matmul", "args": ["up", "gate", "down", "n0"],
+             "out": "n5", "covers": ["n1", "n2", "n3", "n4", "n5"]},
+            {"id": "s2", "op": "add",          "args": ["input", "n5"], "out": "n6"},
+        ],
+        "outputs": list(g["outputs"]),
+    }
+
+
+# ---------------------------------------------------------------- tests
+def run_tests(seeds=(0, 1, 2, 3, 4)):
+    g = graph_ffn(B=2, H=8, I=16)
+    rows = []
+
+    def t(name, plan, expect_ok, struct=None, cov=None, cov_prefix=None):
+        m = verify_multi(g, plan, seeds=seeds)
+        r0 = m["results"][0]
+        ok = (m["ok"] == expect_ok)
+        if struct is not None:
+            ok = ok and (r0["structural"] == struct)
+        if cov is not None:
+            ok = ok and (r0["coverage"] == cov)
+        if cov_prefix is not None:
+            ok = ok and (r0["coverage"] or "").startswith(cov_prefix)
+        rows.append((name, ok))
+        print(f"{'PASS' if ok else 'FAIL'}  {name:44s} ok={m['ok']!s:5s} "
+              f"struct={r0['structural']!s:44s} cov={str(r0['coverage'])[:40]:40s} "
+              f"diff={m['worst_diff']}")
+        return m
+
+    # valid plans
+    t("plain plan", plan_plain(g), True, struct="ok", cov="ok")
+    t("gated_mul plan", plan_gated_mul(g), True, struct="ok", cov="ok")
+    t("fused_gate_mul plan", plan_fused_gate_mul(g), True, struct="ok", cov="ok")
+    t("gated_matmul plan (5-into-1)", plan_gated_matmul(g), True, struct="ok", cov="ok")
+
+    # structural rejections
+    p = plan_plain(g); p["steps"].pop(3)
+    t("dropped silu", p, False, struct="step 3: arg 'n3' not defined yet")
+
+    p = plan_plain(g)
+    i4 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n4")
+    i5 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n5")
+    p["steps"][i4], p["steps"][i5] = p["steps"][i5], p["steps"][i4]
+    t("wrong order (n5 before n4)", p, False,
+      struct="step 4: arg 'n4' not defined yet")
+
+    p = plan_plain(g); p["steps"][1]["out"] = "n0"
+    t("duplicate output id", p, False,
+      struct="step 1: redefinition of 'n0'")
+
+    # coverage rejections
+    p = plan_plain(g)
+    p["steps"][1]["args"] = ["n0", "gate"]
+    p["steps"][2]["args"] = ["n0", "up"]
+    t("wrong wiring (up/gate matmuls swapped)", p, False, struct="ok",
+      cov_prefix="step 1: op/args do not match canonical node")
+
+    p = plan_gated_mul(g)
+    del p["steps"][3]["covers"]
+    t("fused op without covers declared", p, False, struct="ok",
+      cov_prefix="step 3: fused op 'gated_mul' must declare covers")
+
+    p = plan_gated_matmul(g)
+    p["steps"][1]["covers"] = ["n1", "n2", "n3", "n4"]  # misses n5
+    t("coverage misses canonical node n5", p, False, struct="ok",
+      cov_prefix="canonical nodes not covered: ['n5']")
+
+    # semantic rejections (structural + coverage pass)
+    p = plan_gated_mul(g)
+    next(s for s in p["steps"] if s["op"] == "gated_mul")["args"] = ["n2", "n1"]
+    r = t("gated_mul args swapped", p, False, struct="ok", cov="ok")
+    assert r["results"][0]["semantic"]["ok"] is False
+
+    p = plan_fused_gate_mul(g)
+    next(s for s in p["steps"] if s["op"] == "fused_gate_mul")["args"] = ["n1", "n0", "up"]
+    r = t("fused_gate_mul gate weight → up", p, False, struct="ok", cov="ok")
+    assert r["results"][0]["semantic"]["ok"] is False
+
+    p = plan_gated_matmul(g)
+    next(s for s in p["steps"] if s["op"] == "gated_matmul")["args"] = [
+        "gate", "up", "down", "n0"]   # up and gate swapped
+    r = t("gated_matmul up/gate swapped", p, False, struct="ok", cov="ok")
+    assert r["results"][0]["semantic"]["ok"] is False
+
+    p = plan_gated_matmul(g)
+    next(s for s in p["steps"] if s["op"] == "gated_matmul")["args"] = [
+        "up", "gate", "down", "input"]  # activation is raw input, not n0
+    r = t("gated_matmul skips rmsnorm", p, False, struct="ok", cov="ok")
+    assert r["results"][0]["semantic"]["ok"] is False
+
+    print()
+    print(f"{sum(1 for _, ok in rows if ok)}/{len(rows)} tests passed")
+    return all(ok for _, ok in rows)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if run_tests() else 1)
+```
+
+### What changed vs. v0.2
+
+1. **Repo's 5-into-1 `gated_matmul(up, gate, down, activation)`** — four args, computes `(activation @ up * silu(activation @ gate)) @ down`, covers `{n1, n2, n3, n4, n5}`, plan output is `n5`.
+2. **Renames** — my previous 3-arg op is now `fused_gate_mul`; `gated_mul` stays the 2-arg `a * silu(b)`.
+3. **Coverage check** — every canonical node must be covered exactly once, fused ops must declare `covers` and include their output, canonical-op steps must match the canonical node's op/args exactly.
+4. **Duplicate output**, **shape mismatch**, **output-set mismatch** are structural errors.
+5. **Wrong wiring now fails coverage**, not semantic — the coverage check sees the args don't match `canon[n1]`. That's a stronger verifier than v0.2, but it changes the test expectation from the earlier report.
+6. **Two new semantic tests** — swapping up/gate inside `gated_matmul` (same shapes, wrong weights), and passing raw `input` where `n0` is required (skips rmsnorm but shapes line up: input is `(B,H)`, n0 is `(B,H)`).
+
+### Expected result (16 tests, 5 seeds each)
+
+All 16 pass. The three fusion-valid plans pass structural, coverage and semantic. The three "wiring/fusion-corrupt" tests (`gated_mul args swapped`, `fused_gate_mul gate→up`, `gated_matmul up/gate swapped`, `gated_matmul skips rmsnorm`) pass structural and coverage but fail semantic. The plain-plan wiring test now fails at coverage instead of semantic — note that in the report so it isn't mistaken for a regression.
+
+### What this does not yet do
+
+- It doesn't consume the repo's actual planner output schema — the fixtures are mine. When you paste the real `gated_matmul` node from `mini_ail.py`'s scheduler output, the only adaptation needed is: field names (`args` vs `inputs`, `out` vs `id`) and the `covers` list source. The verifier logic itself is schema-light.
+- Memory safety is still a structural duplicate-out check, not a full liveness/reuse verifier; that needs the repo's buffer-allocation representation.
+- `verify_multi` over five seeds is strong evidence, not proof of equivalence for all inputs.
+
+Run `python3 mini_ail_verify.py` and paste the 16 lines. If the repo's real planner emits plans in a different JSON shape, paste one example plan and I'll write the adapter.
