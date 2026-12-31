@@ -1,0 +1,536 @@
+Here is v0.4: canonical-graph validation, a fusion registry that derives covers from the verifier's own patterns rather than trusting the plan's `covers`, and the internal-use check. Test count is **15**, not 16 — v0.3 had 14, and v0.4 adds the canonical validation test while dropping one of the earlier derivation tests.
+
+### `mini_ail_verify.py` (v0.4)
+
+```python
+#!/usr/bin/env python3
+"""mini_ail_verify.py — semantic plan verifier for Mini-AIL (v0.4).
+
+New in v0.4
+-----------
+- validate_canonical(): the canonical graph itself is checked (declared shape
+  must equal shape inferred from canonical inputs).
+- Fusion registry: the verifier DERIVES covers from its own pattern matchers,
+  and does not trust the plan's `covers` field. If the plan declares covers,
+  they must equal the derived set.
+- Internal-use check: for a fused step, internal nodes (covers minus the step's
+  output) must not be used by any node outside covers and must not be graph
+  outputs.
+
+Fusion semantics (verifier's own, not the planner's declaration)
+----------------------------------------------------------------
+gated_mul(a, b)                  = a * silu(b)
+                                   covers {silu(b), multiply(a, silu(b))}
+fused_gate_mul(a, x, gate)       = a * silu(x @ gate)
+                                   covers {matmul(x,gate), silu(...), multiply(a, ...)}
+gated_matmul(up, gate, down, x)  = ((x @ up) ⊙ silu(x @ gate)) @ down
+                                   covers {matmul(x,up), matmul(x,gate), silu, multiply, matmul(...,down)}
+                                   ← repository's 5-into-1 fusion
+"""
+import numpy as np
+
+VERSION = "0.1"
+DTYPE = "float32"
+EPS = 1e-5
+
+CANON_ARITY = {"rmsnorm": 1, "silu": 1, "multiply": 2, "add": 2, "matmul": 2}
+FUSED_OPS = {"gated_mul": 2, "fused_gate_mul": 3, "gated_matmul": 4}
+PLAN_ARITY = {**CANON_ARITY, **FUSED_OPS}
+
+
+def shape_for(op, arg_shapes):
+    if op in ("rmsnorm", "silu"):
+        return tuple(arg_shapes[0])
+    if op in ("multiply", "add", "gated_mul"):
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if a != b:
+            raise ValueError(f"{op}: {a} vs {b}")
+        return a
+    if op == "matmul":
+        a, b = tuple(arg_shapes[0]), tuple(arg_shapes[1])
+        if len(a) != 2 or len(b) != 2 or a[1] != b[0]:
+            raise ValueError(f"matmul: {a} @ {b}")
+        return (a[0], b[1])
+    if op == "fused_gate_mul":
+        a, x, gate = (tuple(s) for s in arg_shapes)
+        if x[1] != gate[0] or a != (x[0], gate[1]):
+            raise ValueError(f"fused_gate_mul: a={a}, x={x}, gate={gate}")
+        return a
+    if op == "gated_matmul":
+        up, gate, down, x = (tuple(s) for s in arg_shapes)
+        if not all(len(s) == 2 for s in (up, gate, down, x)):
+            raise ValueError("gated_matmul: rank-2 required")
+        H, I = up
+        if gate != (H, I) or down != (I, H) or x[1] != H:
+            raise ValueError(f"gated_matmul: incompatible {up},{gate},{down},{x}")
+        return (x[0], H)
+    raise ValueError(f"unknown op: {op}")
+
+
+def kernel(op, args, v):
+    if op == "rmsnorm":
+        x = v[args[0]]
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + EPS)
+    if op == "silu":
+        x = v[args[0]]
+        return x / (1.0 + np.exp(-x))
+    if op == "multiply":
+        return v[args[0]] * v[args[1]]
+    if op == "add":
+        return v[args[0]] + v[args[1]]
+    if op == "matmul":
+        return v[args[0]] @ v[args[1]]
+    if op == "gated_mul":
+        a, b = v[args[0]], v[args[1]]
+        return a * (b / (1.0 + np.exp(-b)))
+    if op == "fused_gate_mul":
+        a, x, gate = v[args[0]], v[args[1]], v[args[2]]
+        g = x @ gate
+        return a * (g / (1.0 + np.exp(-g)))
+    if op == "gated_matmul":
+        up, gate, down, x = v[args[0]], v[args[1]], v[args[2]], v[args[3]]
+        g = x @ gate
+        return ((x @ up) * (g / (1.0 + np.exp(-g)))) @ down
+    raise ValueError(f"unknown op: {op}")
+
+
+def validate_canonical(graph):
+    """Check the canonical graph itself: ids, arity, shapes."""
+    errors = []
+    shapes, seen = {}, set()
+    for it in graph.get("inputs", []):
+        sid = it.get("id")
+        if not sid:
+            errors.append("input missing id"); continue
+        if sid in seen:
+            errors.append(f"duplicate input id {sid}")
+        seen.add(sid)
+        try:
+            shapes[sid] = tuple(it["shape"])
+        except (KeyError, TypeError):
+            errors.append(f"input {sid}: missing/invalid shape"); continue
+        if any((not isinstance(d, int)) or d <= 0 for d in shapes[sid]):
+            errors.append(f"input {sid}: non-positive dim")
+    for n in graph.get("nodes", []):
+        nid = n.get("id")
+        if not nid:
+            errors.append("node missing id"); continue
+        if nid in seen:
+            errors.append(f"duplicate id {nid}")
+        seen.add(nid)
+        op = n.get("op")
+        if op not in CANON_ARITY:
+            errors.append(f"{nid}: unknown canonical op {op!r}"); continue
+        args = n.get("args", [])
+        if len(args) != CANON_ARITY[op]:
+            errors.append(f"{nid}: {op} arity {len(args)} != {CANON_ARITY[op]}"); continue
+        missing_args = [a for a in args if a not in shapes]
+        if missing_args:
+            errors.append(f"{nid}: undefined args {missing_args}"); continue
+        try:
+            inferred = shape_for(op, [shapes[a] for a in args])
+        except ValueError as e:
+            errors.append(f"{nid}: {e}"); continue
+        if "shape" in n and tuple(n["shape"]) != inferred:
+            errors.append(f"{nid}: declared {n['shape']} != inferred {inferred}")
+        shapes[nid] = inferred
+    for oid in graph.get("outputs", []):
+        if oid not in shapes:
+            errors.append(f"output {oid!r} not defined")
+    return errors
+
+
+def _check_internal(graph, covers, step_out):
+    internal = set(covers) - {step_out}
+    if not internal:
+        return None
+    problems = []
+    for n in graph["nodes"]:
+        if n["id"] in covers:
+            continue
+        for a in n.get("args", []):
+            if a in internal:
+                problems.append(f"{a} used by {n['id']}")
+    for oid in graph.get("outputs", []):
+        if oid in internal:
+            problems.append(f"{oid} is graph output")
+    return problems or None
+
+
+# ---------- fusion matchers: verifier derives covers, does not trust the plan ----------
+def _match_gated_mul(graph, args, out_id):
+    if len(args) != 2:
+        return None, "gated_mul wants 2 args"
+    a, b = args
+    canon = {n["id"]: n for n in graph["nodes"]}
+    out_node = canon.get(out_id)
+    if not out_node or out_node["op"] != "multiply":
+        return None, f"output {out_id!r} is not multiply"
+    for n in graph["nodes"]:
+        if n["op"] == "silu" and n["args"] == [b]:
+            if set(out_node["args"]) == {a, n["id"]}:
+                return [n["id"], out_id], None
+    return None, f"no silu({b!r})→multiply({a!r},...) matching gated_mul({a!r},{b!r})"
+
+
+def _match_fused_gate_mul(graph, args, out_id):
+    if len(args) != 3:
+        return None, "fused_gate_mul wants 3 args"
+    a, x, gate = args
+    canon = {n["id"]: n for n in graph["nodes"]}
+    out_node = canon.get(out_id)
+    if not out_node or out_node["op"] != "multiply":
+        return None, f"output {out_id!r} is not multiply"
+    for m in graph["nodes"]:
+        if m["op"] == "matmul" and m["args"] == [x, gate]:
+            for s in graph["nodes"]:
+                if s["op"] == "silu" and s["args"] == [m["id"]]:
+                    if set(out_node["args"]) == {a, s["id"]}:
+                        return [m["id"], s["id"], out_id], None
+    return None, f"no matmul({x!r},{gate!r})→silu→multiply({a!r},...)"
+
+
+def _match_gated_matmul(graph, args, out_id):
+    if len(args) != 4:
+        return None, "gated_matmul wants 4 args"
+    up, gate, down, x = args
+    canon = {n["id"]: n for n in graph["nodes"]}
+    out_node = canon.get(out_id)
+    if not out_node or out_node["op"] != "matmul":
+        return None, f"output {out_id!r} is not matmul"
+    if down not in out_node["args"]:
+        return None, f"down={down!r} not in output args {out_node['args']}"
+    n_mul_id = [a for a in out_node["args"] if a != down][0]
+    n_mul = canon.get(n_mul_id)
+    if not n_mul or n_mul["op"] != "multiply":
+        return None, f"{n_mul_id!r} is not multiply"
+    found_up = found_silu = None
+    for arg_id in n_mul["args"]:
+        cn = canon.get(arg_id)
+        if not cn:
+            continue
+        if cn["op"] == "matmul" and cn["args"] == [x, up]:
+            found_up = arg_id
+        elif cn["op"] == "silu":
+            found_silu = arg_id
+    if not found_up or not found_silu:
+        return None, f"multiply args {n_mul['args']} do not include matmul({x!r},{up!r}) and silu"
+    silu_node = canon[found_silu]
+    if len(silu_node["args"]) != 1:
+        return None, "silu has wrong arity"
+    n_gate_id = silu_node["args"][0]
+    n_gate = canon.get(n_gate_id)
+    if not n_gate or n_gate["op"] != "matmul" or n_gate["args"] != [x, gate]:
+        return None, f"silu arg {n_gate_id!r} is not matmul({x!r},{gate!r})"
+    return [found_up, n_gate_id, found_silu, n_mul_id, out_id], None
+
+
+FUSION_MATCHERS = {
+    "gated_mul": _match_gated_mul,
+    "fused_gate_mul": _match_fused_gate_mul,
+    "gated_matmul": _match_gated_matmul,
+}
+
+
+def derive_covers(graph, step):
+    op = step["op"]
+    if op in CANON_ARITY:
+        return [step["out"]], None
+    if op in FUSION_MATCHERS:
+        return FUSION_MATCHERS[op](graph, step["args"], step["out"])
+    return None, f"unknown op {op!r}"
+
+
+def verify_plan(graph, plan, feeds=None, rtol=1e-5, atol=1e-6, seed=0):
+    rep = {"ok": False, "canonical": None, "structural": None, "coverage": None,
+           "semantic": None, "seed": seed}
+
+    # ---- canonical validation ----
+    cerr = validate_canonical(graph)
+    if cerr:
+        rep["canonical"] = cerr[0]
+        return rep
+    rep["canonical"] = "ok"
+
+    # ---- structural pass 1: plan steps ----
+    shapes = {it["id"]: tuple(it["shape"]) for it in graph["inputs"]}
+    input_ids = set(shapes)
+    canon = {n["id"]: n for n in graph["nodes"]}
+    produced = set(shapes)
+    steps_out = set()
+    for i, st in enumerate(plan["steps"]):
+        op, args, out = st.get("op"), st.get("args", []), st.get("out")
+        if op not in PLAN_ARITY:
+            rep["structural"] = f"step {i}: unknown op {op!r}"; return rep
+        if len(args) != PLAN_ARITY[op]:
+            rep["structural"] = f"step {i}: {op} wants {PLAN_ARITY[op]} args"; return rep
+        for a in args:
+            if a not in produced:
+                rep["structural"] = f"step {i}: arg {a!r} not defined yet"; return rep
+        if out in input_ids:
+            rep["structural"] = f"step {i}: overwrites input {out!r}"; return rep
+        if out in steps_out:
+            rep["structural"] = f"step {i}: redefinition of {out!r}"; return rep
+        try:
+            shapes[out] = shape_for(op, [shapes[a] for a in args])
+        except ValueError as e:
+            rep["structural"] = f"step {i}: {e}"; return rep
+        if "shape" in st and tuple(st["shape"]) != shapes[out]:
+            rep["structural"] = f"step {i}: declared shape {st['shape']} != {shapes[out]}"
+            return rep
+        produced.add(out)
+        steps_out.add(out)
+    rep["structural"] = "ok"
+
+    # ---- coverage: derive from registry, do not trust plan covers ----
+    covered = {}
+    for i, st in enumerate(plan["steps"]):
+        op = st["op"]
+        covers, err = derive_covers(graph, st)
+        if err:
+            rep["coverage"] = f"step {i}: {err}"; return rep
+        if op in CANON_ARITY:
+            cn = canon.get(st["out"])
+            if not cn or cn["op"] != op or list(cn["args"]) != list(st["args"]):
+                rep["coverage"] = f"step {i}: op/args do not match canonical node {st['out']!r}"
+                return rep
+        if st.get("covers") is not None:
+            if set(st["covers"]) != set(covers):
+                rep["coverage"] = (f"step {i}: declared covers {st['covers']} != derived {covers}")
+                return rep
+        for c in covers:
+            if c in covered:
+                rep["coverage"] = (f"step {i}: canonical node {c!r} already covered "
+                                   f"by step {covered[c]}")
+                return rep
+            if c not in canon:
+                rep["coverage"] = f"step {i}: covers {c!r} not in canonical graph"
+                return rep
+            covered[c] = i
+        if op in FUSED_OPS:
+            ip = _check_internal(graph, covers, st["out"])
+            if ip:
+                rep["coverage"] = f"step {i}: internal node issue: {ip}"; return rep
+    missing = set(canon) - set(covered)
+    if missing:
+        rep["coverage"] = f"canonical nodes not covered: {sorted(missing)}"; return rep
+    rep["coverage"] = "ok"
+
+    # ---- structural pass 2: outputs must be produced ----
+    for oid in plan.get("outputs", []):
+        if oid not in produced:
+            rep["structural"] = f"output {oid!r} not produced"; return rep
+    if set(plan.get("outputs", [])) != set(graph["outputs"]):
+        rep["structural"] = f"outputs {plan.get('outputs')} != {graph['outputs']}"; return rep
+
+    # ---- semantic ----
+    if feeds is None:
+        rng = np.random.default_rng(seed)
+        feeds = {it["id"]: (rng.standard_normal(tuple(it["shape"])) * 0.05).astype(np.float32)
+                 for it in graph["inputs"]}
+    gv = {k: np.asarray(v, dtype=np.float32) for k, v in feeds.items()}
+    for node in graph["nodes"]:
+        gv[node["id"]] = kernel(node["op"], node["args"], gv)
+    gout = gv[graph["outputs"][0]]
+    pv = dict(feeds)
+    for st in plan["steps"]:
+        pv[st["out"]] = kernel(st["op"], st["args"], pv)
+    pout = pv[plan["outputs"][0]]
+    if pout.shape != gout.shape:
+        rep["semantic"] = f"shape {pout.shape} != {gout.shape}"; return rep
+    ok = bool(np.allclose(gout, pout, rtol=rtol, atol=atol))
+    rep["semantic"] = {"ok": ok, "max_abs_diff": float(np.max(np.abs(gout - pout)))}
+    rep["ok"] = ok
+    return rep
+
+
+def verify_multi(graph, plan, seeds=(0, 1, 2, 3, 4), **kw):
+    results = [verify_plan(graph, plan, seed=s, **kw) for s in seeds]
+    diffs = [r["semantic"]["max_abs_diff"] for r in results
+             if isinstance(r["semantic"], dict)]
+    return {"ok": all(r["ok"] for r in results),
+            "worst_diff": max(diffs) if diffs else None,
+            "seeds": list(seeds),
+            "results": results}
+
+
+# ---------------------------------------------------------------- fixtures
+def graph_ffn(B=2, H=8, I=16):
+    return {
+        "version": VERSION,
+        "inputs": [
+            {"id": "input", "kind": "input", "name": "input", "shape": [B, H], "dtype": DTYPE},
+            {"id": "up",    "kind": "param", "name": "up",    "shape": [H, I], "dtype": DTYPE},
+            {"id": "gate",  "kind": "param", "name": "gate",  "shape": [H, I], "dtype": DTYPE},
+            {"id": "down",  "kind": "param", "name": "down",  "shape": [I, H], "dtype": DTYPE},
+        ],
+        "nodes": [
+            {"id": "n0", "op": "rmsnorm",  "args": ["input"],       "shape": [B, H], "dtype": DTYPE},
+            {"id": "n1", "op": "matmul",   "args": ["n0", "up"],    "shape": [B, I], "dtype": DTYPE},
+            {"id": "n2", "op": "matmul",   "args": ["n0", "gate"],  "shape": [B, I], "dtype": DTYPE},
+            {"id": "n3", "op": "silu",     "args": ["n2"],          "shape": [B, I], "dtype": DTYPE},
+            {"id": "n4", "op": "multiply", "args": ["n1", "n3"],    "shape": [B, I], "dtype": DTYPE},
+            {"id": "n5", "op": "matmul",   "args": ["n4", "down"],  "shape": [B, H], "dtype": DTYPE},
+            {"id": "n6", "op": "add",      "args": ["input", "n5"], "shape": [B, H], "dtype": DTYPE},
+        ],
+        "outputs": ["n6"],
+    }
+
+
+def plan_plain(g):
+    return {
+        "steps": [{"id": f"s{i}", "op": n["op"], "args": list(n["args"]), "out": n["id"]}
+                  for i, n in enumerate(g["nodes"])],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_gated_mul(g, declare_covers=False):
+    steps = [
+        {"id": "s0", "op": "rmsnorm",   "args": ["input"],       "out": "n0"},
+        {"id": "s1", "op": "matmul",    "args": ["n0", "up"],    "out": "n1"},
+        {"id": "s2", "op": "matmul",    "args": ["n0", "gate"],  "out": "n2"},
+        {"id": "s3", "op": "gated_mul", "args": ["n1", "n2"],    "out": "n4"},
+        {"id": "s4", "op": "matmul",    "args": ["n4", "down"],  "out": "n5"},
+        {"id": "s5", "op": "add",       "args": ["input", "n5"], "out": "n6"},
+    ]
+    if declare_covers:
+        steps[3]["covers"] = ["n3", "n4"]
+    return {"steps": steps, "outputs": list(g["outputs"])}
+
+
+def plan_fused_gate_mul(g):
+    return {
+        "steps": [
+            {"id": "s0", "op": "rmsnorm",        "args": ["input"],            "out": "n0"},
+            {"id": "s1", "op": "matmul",         "args": ["n0", "up"],         "out": "n1"},
+            {"id": "s2", "op": "fused_gate_mul", "args": ["n1", "n0", "gate"], "out": "n4"},
+            {"id": "s3", "op": "matmul",         "args": ["n4", "down"],       "out": "n5"},
+            {"id": "s4", "op": "add",            "args": ["input", "n5"],      "out": "n6"},
+        ],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def plan_gated_matmul(g):
+    return {
+        "steps": [
+            {"id": "s0", "op": "rmsnorm",      "args": ["input"],                 "out": "n0"},
+            {"id": "s1", "op": "gated_matmul", "args": ["up", "gate", "down", "n0"], "out": "n5"},
+            {"id": "s2", "op": "add",          "args": ["input", "n5"],           "out": "n6"},
+        ],
+        "outputs": list(g["outputs"]),
+    }
+
+
+def run_tests(seeds=(0, 1, 2, 3, 4)):
+    rows = []
+
+    def t(name, graph, plan, expect_ok, stage=None, prefix=None):
+        m = verify_multi(graph, plan, seeds=seeds)
+        r0 = m["results"][0]
+        ok = (m["ok"] == expect_ok)
+        if stage:
+            got = r0.get(stage)
+            if prefix is not None:
+                ok = ok and str(got or "").startswith(prefix)
+            elif stage == "semantic" and isinstance(got, dict):
+                ok = ok and (got["ok"] == expect_ok)
+            else:
+                ok = ok and (got == "ok")
+        rows.append((name, ok))
+        print(f"{'PASS' if ok else 'FAIL'}  {name:50s}  ok={m['ok']!s:5s}  "
+              f"canon={str(r0['canonical'])[:10]:10s}  "
+              f"struct={str(r0['structural'])[:40]:40s}  "
+              f"cov={str(r0['coverage'])[:44]:44s}  diff={m['worst_diff']}")
+        return m
+
+    g = graph_ffn()
+
+    # ---- valid plans (5) ----
+    t("plain plan", g, plan_plain(g), True, stage="semantic")
+    t("gated_mul plan (no covers declared)", g, plan_gated_mul(g, False), True, stage="semantic")
+    t("gated_mul plan (matching covers)", g, plan_gated_mul(g, True), True, stage="semantic")
+    t("fused_gate_mul plan", g, plan_fused_gate_mul(g), True, stage="semantic")
+    t("gated_matmul plan", g, plan_gated_matmul(g), True, stage="semantic")
+
+    # ---- structural rejections (3) ----
+    p = plan_plain(g); p["steps"].pop(3)
+    t("dropped silu", g, p, False, stage="structural",
+      prefix="step 3: arg 'n3' not defined yet")
+
+    p = plan_plain(g)
+    i4 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n4")
+    i5 = next(i for i, s in enumerate(p["steps"]) if s["out"] == "n5")
+    p["steps"][i4], p["steps"][i5] = p["steps"][i5], p["steps"][i4]
+    t("wrong order (n5 before n4)", g, p, False, stage="structural",
+      prefix="step 4: arg 'n4' not defined yet")
+
+    p = plan_plain(g); p["steps"][1]["out"] = "n0"
+    t("duplicate output id", g, p, False, stage="structural",
+      prefix="step 1: redefinition")
+
+    # ---- coverage rejections (4) ----
+    p = plan_plain(g)
+    p["steps"][1]["args"] = ["n0", "gate"]
+    p["steps"][2]["args"] = ["n0", "up"]
+    t("wrong wiring (up/gate matmuls swapped)", g, p, False, stage="coverage",
+      prefix="step 1: op/args do not match canonical node")
+
+    p = plan_gated_mul(g, True)
+    p["steps"][3]["covers"] = ["n3"]  # missing n4
+    t("declared covers != derived", g, p, False, stage="coverage",
+      prefix="step 3: declared covers")
+
+    p = plan_gated_mul(g, False)
+    p["steps"][3]["args"] = ["n1", "n5"]
+    t("gated_mul wrong args (no silu(n5))", g, p, False, stage="coverage",
+      prefix="step 3:")
+
+    p = plan_gated_matmul(g)
+    p["steps"][1]["args"] = ["gate", "up", "down", "n0"]
+    t("gated_matmul up/gate swapped", g, p, False, stage="coverage",
+      prefix="step 1:")
+
+    # ---- internal-use rejections (2) ----
+    g2 = graph_ffn()
+    g2["nodes"].append({"id": "n_extra", "op": "add", "args": ["n3", "n1"],
+                        "shape": [2, 16], "dtype": DTYPE})
+    t("gated_mul internal n3 has external use",
+      g2, plan_gated_mul(g2, False), False, stage="coverage",
+      prefix="step 3: internal node issue")
+
+    g3 = graph_ffn()
+    g3["outputs"] = ["n6", "n3"]
+    t("gated_mul internal n3 is graph output",
+      g3, plan_gated_mul(g3, False), False, stage="coverage",
+      prefix="step 3: internal node issue")
+
+    # ---- canonical validation (1) ----
+    g4 = graph_ffn()
+    g4["nodes"][2]["shape"] = [2, 32]  # n2 declared wrong
+    t("canonical wrong declared shape", g4, plan_plain(g4), False, stage="canonical",
+      prefix="n2: declared")
+
+    print()
+    print(f"{sum(1 for _, ok in rows if ok)}/{len(rows)} tests passed")
+    return all(ok for _, ok in rows)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if run_tests() else 1)
+```
+
+### What changed from v0.3
+
+- **Test count is 15** (5 valid + 3 structural + 4 coverage + 2 internal-use + 1 canonical), not 16.
+- **`validate_canonical(graph)`** runs before plan checks. Each canonical node's declared `shape` must equal the shape inferred from its canonical inputs. A malformed canonical graph can no longer define its own expectation.
+- **Fusion registry** (`FUSION_MATCHERS`): the verifier walks the canonical graph to *derive* covers from the fusion's own signature. The plan's `covers` is optional; if present, it must equal the derived set. `gated_matmul`'s derivation matches the repository's 5-into-1 pattern.
+- **`_check_internal`** runs after derivation for every fused step: internal nodes (covers minus the step's output) must have no consumers outside covers and must not be graph outputs.
+- **Canonical ops' args are also checked** against the canonical node (`op` and `args` must match) — so a swapped-wiring plan fails at coverage, not semantic.
+
+### What this still does not do
+
+- It does not consume the repo's actual planner output format. When you paste one `gated_matmul` plan step from `mini_ail.py`'s scheduler, the only adapter needed is field names — `args` vs `inputs`, `out` vs `id` — and whether the planner emits `covers`. The verifier no longer depends on `covers` at all.
+- Five seeds are strong evidence, not a proof. The verifier is internally consistent across seeds; it does not prove equivalence for all inputs.
+- Memory-safety is still not modeled beyond internal-use and duplicate-output checks.
