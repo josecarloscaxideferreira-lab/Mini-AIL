@@ -1,0 +1,1160 @@
+Below is a consolidated project record, dated **31 December 2026**. It separates established implementation, reported test results, experimental measurements, unresolved verification, and the next actions. It is structured so it can be saved as a project reference and used to resume work without reconstructing the conversation.
+
+# Mini-AIL
+## Project Status, Technical Decisions and Reproducibility Record
+
+**Reference date:** 31 December 2026  
+**Project:** Mini-AIL  
+**Repository:** https://github.com/josecarloscaxideferreira-lab/Mini-AIL
+
+---
+
+# 1. Executive summary
+
+Mini-AIL is an experimental machine-native computational substrate.
+
+The central objective is to let a machine:
+
+1. Represent a computation once in a canonical form.
+2. Generate alternative execution plans for that computation.
+3. Independently verify that each plan preserves the original computation.
+4. Evaluate the resource requirements of verified plans.
+5. Select an appropriate execution strategy under resource and performance constraints.
+6. Execute the selected plan.
+
+The important architectural distinction is between **what a computation means** and **how it is executed**.
+
+The canonical graph defines the computation. Execution plans are alternative realizations of that graph. Optimizations must not silently change the canonical definition.
+
+Mini-AIL has progressed beyond an initial experiment. It has a computational graph, an implementation, a planner, fusion and chunking strategies, tests, and an independent-verification prototype.
+
+A native planner/verifier integration experiment has also been reported, including numerical comparisons and rejection of deliberately corrupted plans.
+
+The latest development work concerns reproducibility and performance measurement. A benchmark script, `bench_chunks.py`, has been revised to test exact chunk widths and compare their execution performance under controlled conditions.
+
+**The immediate priority is no longer architectural design. It is reproducibility, packaging, and measured performance.**
+
+The next major milestone is to establish that the exact repository version passes its tests in a fresh clone, then collect controlled benchmark results.
+
+---
+
+# 2. The underlying vision
+
+Mini-AIL is not intended to be merely another programming language, a human-readable notation, or a copy of an AI model's hidden representation.
+
+The longer-term ambition is to develop a machine-oriented representation in which computations, dependencies, operations, constraints and resource consequences are explicit.
+
+A mature system should be able to:
+
+- Represent computational intent independently of a particular execution strategy.
+- Generate different valid realizations of the same computation.
+- Verify those realizations independently.
+- Estimate memory, operations and other resource requirements.
+- Measure actual execution behaviour.
+- Learn which strategies work best under different hardware and workload conditions.
+- Extend its vocabulary and computational capabilities compositionally.
+
+The longer-term research question is:
+
+**Can a machine-oriented computational substrate represent a computation once, generate alternative implementations, independently verify them, understand their resource consequences, and select the most appropriate execution strategy?**
+
+Mini-AIL is an experimental step towards answering that question.
+
+## 2.1 Intellectual influences
+
+### Antonio Damasio — *Descartes' Error*
+
+The project explicitly retains the influence of Antonio Damasio's work.
+
+Relevant ideas include:
+
+- Reasoning does not operate independently of biological regulation.
+- Emotion and bodily signals can participate in decision-making.
+- The somatic marker hypothesis describes how anticipated consequences can influence choices.
+- Homeostasis and organism-environment relationships matter to biological intelligence.
+
+For Mini-AIL, these ideas are research inspiration rather than claims that machines have biological feelings.
+
+Possible functional analogues include system condition, resource availability, constraints, priorities, expected consequences, feedback and regulation.
+
+### Collective intelligence
+
+Another important influence is the idea that intelligence can emerge through the accumulation, integration and application of knowledge across many individuals and generations.
+
+The project considers whether a computational substrate could eventually support machine knowledge that is accumulated, combined, evaluated and developed over time.
+
+This remains a long-term research ambition, not an implemented Mini-AIL capability.
+
+---
+
+# 3. Architecture — frozen
+
+The architecture is deliberately separated into distinct stages:
+
+```text
+Canonical Graph (immutable source of truth)
+       |
+       v
+Candidate Execution Plans
+       |
+       v
+Independent Verifier
+       |
+       +------ Invalid → Reject
+       |
+       v
+Verified Plans
+       |
+       v
+Cost Evaluation
+       |
+       v
+Plan Selection
+       |
+       v
+Execution
+```
+
+## 3.1 Canonical graph
+
+The canonical graph defines what the computation is.
+
+It is the source of truth and must remain independent of optimizations.
+
+## 3.2 Candidate execution plans
+
+The planner generates alternative ways to execute the canonical graph.
+
+Examples include:
+
+- Source-order execution.
+- Dependency-aware reordering.
+- Fused execution.
+- Chunked fused execution.
+
+A plan is not allowed to redefine the canonical computation.
+
+## 3.3 Independent verification
+
+The verifier determines whether a candidate plan faithfully realizes the canonical graph.
+
+The verifier must not simply trust the planner's declarations about coverage, correctness or resource use.
+
+Invalid plans must be rejected before their claimed cost advantage is considered.
+
+## 3.4 Cost evaluation
+
+Only verified plans should be considered for cost-based selection.
+
+The cost model must distinguish analytical predictions from measured execution behaviour.
+
+## 3.5 Plan selection and execution
+
+The eventual objective is to select a plan based on the actual requirements and constraints of the task.
+
+The architecture is frozen until the current reproducibility and performance milestones have been completed.
+
+---
+
+# 4. Implemented Mini-AIL computational model
+
+The main implementation is in:
+
+- `mini_ail.py`
+- `test_mini_ail.py`
+
+The canonical graph schema is versioned and currently identified as version `0.1`.
+
+Its principal fields are:
+
+- `inputs`
+- `nodes`
+- `outputs`
+
+The implementation includes:
+
+- Canonical graph construction.
+- A small domain-specific language.
+- Deterministic serialization.
+- Shape inference.
+- Graph validation.
+- Dtype handling.
+- Analytical FLOP counting.
+- Logical byte accounting.
+- NumPy reference kernels.
+- Execution.
+- Numerical verification.
+- Timing and prediction interfaces.
+- Dependency-aware reordering.
+- Gated-FFN fusion.
+- Column-chunked fused execution.
+- Activation peak accounting.
+- Effect-order constraints.
+- Budget-aware planning.
+
+The supported operation vocabulary includes:
+
+- `rmsnorm`
+- `matmul`
+- `silu`
+- `multiply`
+- `add`
+- `dropout`
+
+## 4.1 Canonical FFN
+
+The canonical FFN topology is:
+
+```text
+rmsnorm
+   |
+   +---- matmul (up)
+   |
+   +---- matmul (gate)
+              |
+             silu
+              |
+          multiply
+              |
+          matmul (down)
+              |
+             add
+```
+
+Equivalently:
+
+```text
+rmsnorm → matmul → matmul → silu → multiply → matmul → add
+```
+
+The frozen canonical dimensions used for the large analytical example are:
+
+- Batch: 8
+- Hidden size: 8192
+- Intermediate size: 28672
+- Dtype: float32
+
+The reported analytical totals are:
+
+| Quantity | Value |
+|---|---:|
+| Total FLOPs | 11,275,763,712 |
+| Logical bytes | 2,828,009,472 |
+
+These are analytical operation and data-volume estimates, not measured hardware execution results.
+
+---
+
+# 5. Native planner
+
+The native planner is exposed through:
+
+```python
+mini_ail.plan(graph, budget=None)
+```
+
+Its output includes:
+
+- `peak_activation_bytes`
+- `chunk`
+- `fused`
+- `order`
+- `steps`
+
+Primitive steps include fields such as:
+
+- `id`
+- `kind`
+- `args`
+- `node`
+- `out_bytes`
+- `workspace_bytes`
+
+Fused steps include:
+
+- `id`
+- `kind = "gated_matmul"`
+- `args`
+- `chunk`
+- `out_bytes`
+- `workspace_bytes`
+
+## 5.1 Planner strategies
+
+The planner supports:
+
+1. Source-order execution.
+2. Dependency-aware reordering.
+3. Gated FFN fusion.
+4. Chunk-width selection under an activation-memory budget.
+
+## 5.2 Fusion
+
+The gated FFN fusion combines five canonical operations:
+
+```text
+left = matmul(a, u)
+gate = matmul(a, g)
+act  = silu(gate)
+prod = multiply(left, act)
+out  = matmul(prod, d)
+```
+
+The four intermediate IDs are absorbed into the fused operation. The final matmul ID remains the fused step's ID.
+
+**Important argument-order detail:**
+
+The native fusion implementation uses:
+
+```text
+[u, g, d, a]
+```
+
+Specifically:
+
+- `_match_gated()` returns `[u, g, d, a]`.
+- `_fused_kernel(step, u, g, d, a)` receives that order.
+- `_execute()` dispatches accordingly.
+
+An adapter that assumes `[a, u, g, d]` is incorrect.
+
+This detail matters when connecting the planner to an independent verifier.
+
+---
+
+# 6. Independent verification
+
+The project developed a standalone verifier prototype in:
+
+`mini_ail8.txt`
+
+This was a separate verifier and scheduler, initially not wired directly to the native planner.
+
+The verifier evolved through several versions:
+
+- v0.1–v0.2: structural validation, topological order, arity, defined arguments, shapes, liveness diagnostics, semantic comparison and adversarial tests.
+- v0.3: gated fusion operations and coverage checks.
+- v0.4: independent canonical graph validation, fusion matching that derives coverage instead of trusting plan declarations, and internal-node-use checks.
+- v0.5: exact feed key sets, shape/dtype checks, multiple outputs, dtype propagation and consistency.
+
+## 6.1 Reported standalone test result
+
+The user reported:
+
+```text
+UNIT TESTS        : 23/23
+INTEGRATION TESTS : 8/8
+TOTAL             : 31/31
+VERDICT: ALL TESTS PASSED
+```
+
+This result belongs to the standalone verifier prototype and its scheduler.
+
+It should not be confused with a clean-clone reproduction of the newer native planner/verifier integration test.
+
+## 6.2 Native integration experiment
+
+A later experiment connected the independent verifier to actual native planner and execution functions.
+
+The module was assembled from audited live source and imported as:
+
+```python
+import mini_ail
+```
+
+The experiment used:
+
+- `mini_ail.plan()`
+- `mini_ail._execute()`
+
+The verifier remained separate and did not call the planner's coverage or accounting helpers to decide semantic acceptance.
+
+### Provenance limitation
+
+The GitHub raw fetch into the execution sandbox failed because of network/DNS limitations.
+
+The module was assembled from audited live source, but its byte-for-byte identity with the repository file was not established.
+
+The correct classification is:
+
+**Native implementation-path integration demonstrated; exact repository artifact provenance and clean-clone reproducibility pending.**
+
+## 6.3 Integration experiment configuration
+
+The small FFN used:
+
+- Batch: 2
+- Hidden size: 64
+- Intermediate size: 128
+
+The first budget attempt did not produce fusion, so it was rejected as insufficient for testing fused-plan correctness.
+
+A later attempt used budget `3545`, which produced an actual fused plan.
+
+### Results
+
+| Property | Plan A | Plan B |
+|---|---:|---:|
+| Source | `plan(graph)` | `plan(graph, budget=3545)` |
+| Steps | 7 | 3 |
+| Fused | None | `['n5']` |
+| Chunk | None | 83 |
+| Planned activation peak | 4096 B | 3528 B |
+| Independently calculated peak | 4096 B | 3528 B |
+
+Plan B's fused argument list was:
+
+```text
+['up', 'gate', 'down', 'n0']
+```
+
+This confirms the `[u, g, d, a]` ordering.
+
+### Corruption tests
+
+The experiment deliberately corrupted fused plans by:
+
+- Swapping up/gate weights.
+- Removing an operation.
+- Duplicating an operation.
+- Introducing bad ordering.
+- Changing the output.
+- Supplying an incorrect fusion activation input.
+
+All tested corruptions were rejected.
+
+### Numerical comparison
+
+| Comparison | Maximum absolute error |
+|---|---:|
+| Plan A against itself | 0 |
+| Plan B against Plan A | Approximately 3.725 × 10⁻⁹ |
+
+Tolerance:
+
+```python
+rtol=1e-4
+atol=1e-6
+```
+
+The comparison passed `allclose`.
+
+### Activation memory
+
+| Plan | Planned peak | Independent peak |
+|---|---:|---:|
+| A | 4096 B | 4096 B |
+| B | 3528 B | 3528 B |
+
+Reduction:
+
+- 568 bytes.
+- Approximately 13.867%.
+
+This is analytical activation peak accounting, not measured physical memory.
+
+Workspace accounting was not independently established by this experiment.
+
+### Integration milestone
+
+The experiment reported successful completion of:
+
+1. Generation of two different native plans.
+2. Independent verification of both plans.
+3. Rejection of deliberately corrupted plans.
+4. Numerical agreement within tolerance.
+5. Agreement between planned and independently calculated activation peaks.
+
+This was a meaningful logical integration milestone, with exact artifact provenance and clean-clone reproducibility still outstanding.
+
+---
+
+# 7. Latest demo and test report
+
+The user subsequently reported running the updated repository copy in a CPU sandbox.
+
+The reported result was:
+
+**31/31 tests passed.**
+
+The demo output was:
+
+```text
+canonical FFN: 7 nodes
+  total FLOPs:  11,275,763,712
+  total bytes:  2,828,009,472
+executed small FFN: out (2, 512), finite=True
+canonical activation peak: 3,670,016
+  reordered:  3,014,656 (no chunking)
+  under 1 MiB: 1,048,512 (chunk 2,730)
+```
+
+## 7.1 What was actually executed
+
+The small FFN was executed:
+
+- Output shape: `(2, 512)`.
+- All output values were finite.
+
+The large canonical FFN was not executed.
+
+For the canonical 8 × 8192 × 28672 configuration, the demo calculated operation counts and memory plans only.
+
+This distinction is essential:
+
+- Analytical planning of the canonical case: demonstrated by the reported demo.
+- Full execution of the canonical case: not demonstrated.
+- Physical memory measurement of the canonical case: not demonstrated.
+
+## 7.2 Memory reductions
+
+Against the unfused source-order baseline of 3,670,016 bytes:
+
+| Strategy | Planned activation peak | Reduction |
+|---|---:|---:|
+| Source order | 3,670,016 B | Baseline |
+| Reordered | 3,014,656 B | 17.9% |
+| Under 1 MiB budget | 1,048,512 B | 71.4% |
+
+The percentages are correct relative to the source-order baseline.
+
+These are planner estimates.
+
+Physical memory was traced only for small test cases, not the canonical configuration.
+
+---
+
+# 8. Traced allocation versus physical memory
+
+A discussion clarified the use of Python's `tracemalloc`.
+
+The user tested a 40,000,000-byte NumPy array and observed approximately 40,000,120 traced bytes.
+
+Therefore, NumPy array buffers can be visible to `tracemalloc` in the tested environment.
+
+The important limitation is that `tracemalloc` may miss allocations made internally by native libraries, including allocations by BLAS implementations.
+
+It is also not equivalent to process RSS.
+
+The terminology is therefore frozen as:
+
+- **Planned activation peak:** analytical planner estimate.
+- **Traced allocation peak:** allocation peak observed by `tracemalloc`.
+- **Process RSS:** operating-system-reported resident memory.
+- **Physical memory:** should not be claimed from planner accounting or `tracemalloc` alone.
+
+These quantities must not be conflated.
+
+---
+
+# 9. Earlier chunk-width timing experiment
+
+The user reported an exploratory timing experiment with:
+
+- Batch: 8
+- Hidden size: 512
+- Intermediate size: 1792
+- One computational thread
+- Median of 40 runs
+- Repeated once
+
+Reported results:
+
+| Strategy | Chunk | Planned activation peak | Time |
+|---|---:|---:|---:|
+| Unfused | — | 229,376 B | 3.1 ms |
+| Fused | 529 | 99,936 B | 3.0 ms |
+| Fused | 113 | 60,000 B | 2.6 ms |
+| Fused | 8 | 49,920 B | 6.7–6.8 ms |
+
+## 9.1 Interpretation
+
+The reported chunk-113 result was:
+
+- Approximately 74% lower planned activation peak than unfused.
+- Approximately 15% faster than unfused.
+
+Chunk 8 used less planned activation memory but was substantially slower.
+
+This is important because it demonstrates why the planner should not simply select the widest chunk that fits a memory budget.
+
+Chunk width can influence execution time non-monotonically.
+
+However, this was one small configuration. It is exploratory evidence, not a general performance conclusion.
+
+These measurements have not been independently reproduced here.
+
+---
+
+# 10. Benchmark protocol — frozen decisions
+
+The latest work has focused on creating a controlled benchmark script:
+
+`bench_chunks.py`
+
+The script is intended to benchmark exact chunk widths, compare them against unfused execution, and produce machine-readable JSON results.
+
+## 10.1 Exact chunk widths
+
+The public interface:
+
+```python
+plan(graph, budget=None)
+```
+
+accepts a memory budget, not an exact requested chunk width.
+
+The benchmark therefore uses the private scheduling function `_schedule()` for exact-width fused candidates.
+
+This is accepted for the controlled experiment, with the following distinction:
+
+- `planning_plan_s`: time spent calling the public `plan()` interface.
+- `planning_schedule_s`: time spent constructing a schedule through `_schedule()`.
+
+These are different operations and must not be presented as equivalent measures of planner search cost.
+
+The benchmark must verify that each candidate is what its name says:
+
+- The unfused candidate must actually be unfused.
+- Each fused candidate must contain the expected fused operation.
+- The actual scheduled chunk width must equal the requested width.
+
+## 10.2 Benchmark configurations
+
+Three configurations were proposed:
+
+| Configuration | Batch | Hidden | Intermediate |
+|---|---:|---:|---:|
+| Small | 8 | 512 | 1792 |
+| Medium | 8 | 2048 | 7168 |
+| Large | 8 | 4096 | 14336 |
+
+The canonical 8 × 8192 × 28672 case remains a separate planning and feasibility test initially.
+
+Full canonical execution is not required for the first chunk-width performance comparison.
+
+## 10.3 Candidate widths
+
+Candidates:
+
+- Unfused reference.
+- Full-width fused execution, if supported.
+- Chunk 529.
+- Chunk 256.
+- Chunk 113.
+- Chunk 64.
+- Chunk 32.
+- Chunk 8.
+
+Widths exceeding the intermediate dimension should be skipped.
+
+The script must record the actual selected width rather than assuming a requested width was honoured.
+
+## 10.4 Timing protocol
+
+Frozen settings:
+
+- CPU execution.
+- One computational thread.
+- BLAS/OpenMP thread counts fixed to one before NumPy import.
+- Same input tensors and weights across candidates within a configuration.
+- Five warm-up executions.
+- Twenty timed executions per candidate.
+- Median execution time as the primary measurement.
+- Two independent sessions.
+- Randomized candidate order within each round.
+- Recorded random seed.
+- Planning time reported separately from execution time.
+
+The objective is to reduce the risk that machine drift or execution order favours one candidate.
+
+## 10.5 Verdict rules
+
+The comparison uses unfused execution as the reference.
+
+A candidate is:
+
+**Faster**
+- At least 5% faster than unfused in both sessions.
+
+**Slower**
+- At least 5% slower than unfused in both sessions.
+
+**Equivalent**
+- Difference under 5% in both sessions.
+
+**Inconclusive**
+- Any other combination, including disagreement between sessions.
+
+These definitions were accepted as unambiguous.
+
+A candidate classified as faster must be confirmed in a third independent session before the planner is changed to prefer it.
+
+## 10.6 Numerical tolerance
+
+The benchmark tolerance was explicitly settled as:
+
+```python
+rtol=1e-4
+atol=1e-5
+```
+
+The absolute tolerance matches the existing test's tolerance.
+
+The user reported observing differences up to approximately 4.5 × 10⁻⁶ in previous comparisons.
+
+The tolerance must not be changed after observing benchmark failures.
+
+The script should record maximum absolute error as well as pass/fail.
+
+## 10.7 Required benchmark safeguards
+
+The user reported implementing and deliberately testing the following safeguards:
+
+1. Candidate identity validation.
+2. Session-integrity comparison.
+3. Input/configuration validation before comparing JSON files.
+4. Separate planning-time fields.
+5. Frozen numerical tolerance.
+
+The script should reject sessions whose recorded properties differ, including:
+
+- Working-tree status.
+- Seed.
+- Thread settings.
+- Candidate names.
+- Requested widths.
+- Benchmark configurations.
+
+The script also requires a committed, clean working tree before a real benchmark run.
+
+The user reported deliberately triggering the safeguards and observing that they refused invalid runs.
+
+This is a user-reported test result; the final script still needs inspection against the exact committed artifact.
+
+---
+
+# 11. Benchmark script version and SHA-256
+
+Two script versions have been discussed.
+
+### Earlier version
+
+```text
+a6e5fcd361106e1eee3691afd81617e8ef86433fc2a34d2f89e117961325a5f2
+```
+
+This version was superseded.
+
+It used the earlier tolerance and did not include all the later safeguards.
+
+### Revised final version, according to the user
+
+```text
+83007a98a7b7087001a6baab54182d63a1ba72e575a7a3f8a9955d59a1f3e057  bench_chunks.py
+```
+
+The user reported that this version includes:
+
+- `atol=1e-5`.
+- Candidate identity checks.
+- Session-integrity checks.
+- Separate planning-time fields.
+- A clean, committed working-tree requirement.
+- Deliberately tested safeguards.
+
+The revised script is the intended version to freeze.
+
+**Important unresolved artifact issue:**
+
+The user said the revised script was in:
+
+`bench_chunks_final_83007a98.zip`
+
+The user reported that their local copy hashes to the expected SHA-256.
+
+However, the assistant did not receive a confirmed, inspectable copy of that ZIP during the latest exchange.
+
+The earlier uploaded script was still the old version with hash beginning `a6e5fcd3`.
+
+The previous assistant also reported that the revised version was not visible on the GitHub default `main` branch at the time of its check.
+
+The current state of GitHub has not been conclusively re-established in this record.
+
+Therefore, do not claim that the revised script is already committed or available on `main`.
+
+---
+
+# 12. Exact repository files associated with the latest reported 31/31 tests
+
+The user supplied these SHA-256 hashes as the files behind the latest reported 31/31 result:
+
+```text
+fbddadafad9282331c54bae14258ba84bd49c03fb08d6805d073b7d116983bff  mini_ail.py
+
+9bf929b764f27ac10e0e0697936d422a4edc863207dafa505bc66b718769e2f3  test_mini_ail.py
+
+d41f4dd68f06c7ea1b5b719db89f286b199e8b09ca88ab25c211e3ae0b11231a  test_native_planner_verifier.py
+
+c4ccda750e460cb31c1eda286557909e2729a9309869bbbbcbc1254feacc0304  README.md
+```
+
+These are the target hashes for the updated repository version.
+
+The user proposed the following reproducibility record:
+
+```bash
+git rev-parse HEAD
+git status --porcelain
+sha256sum mini_ail.py test_mini_ail.py test_native_planner_verifier.py README.md
+python3 -c "import numpy, platform; print(numpy.__version__, platform.python_version())"
+python3 -m unittest -v test_mini_ail test_native_planner_verifier
+```
+
+The working tree should be clean before running the tests.
+
+If a hash differs, line endings should be checked before concluding that the source code is different.
+
+## 12.1 Important distinction about test evidence
+
+The 31/31 result is user-reported from their CPU sandbox.
+
+It has not yet been reproduced in a clean clone by the assistant against the exact four files above.
+
+The correct status is:
+
+**User-reported 31/31 pass; independent clean-clone reproduction pending.**
+
+---
+
+# 13. Earlier ZIP inspection and packaging mismatch
+
+An earlier uploaded archive was:
+
+`Mini-AIL-main.zip`
+
+It was not the later update archive the user described.
+
+The archive was accessible and its contents were listed.
+
+It included:
+
+- `mini_ail.py`
+- `test_mini_ail.py`
+- `README.md`
+- Historical one-block files.
+- `mini_ail8.txt`
+- Old ZIP and patch artifacts.
+- `requirements.txt`
+- Other scripts and documentation.
+
+It contained older root-level files such as:
+
+- `blocks.py`
+- `blocks_torch-1.py`
+- `blocks_torch-2.py`
+- `blocks_torch.py`
+- `compare_predictors.py`
+- `block_calib.json`
+
+The top-level listing did not show:
+
+- `independent_verifier.py`
+- `test_native_planner_verifier.py`
+- A standalone `one-block/` folder.
+
+The archive included the identifier:
+
+```text
+770e7fb7ed8fcbfa47f0d5db415c664aae26527c
+```
+
+It was not validated as a Git commit.
+
+This archive should not be assumed to contain the latest update.
+
+The user later supplied the four hashes for the newer version, which supersede assumptions based on this earlier ZIP.
+
+---
+
+# 14. Correct execution order for packaging and reproducibility
+
+The user corrected an earlier ordering mistake.
+
+A fresh clone only contains committed files. Since the benchmark script refuses to run on an uncommitted or dirty tree, the correct order is:
+
+## Step 1 — Update the repository
+
+Add the updated Mini-AIL files if they are not already present.
+
+Add the revised `bench_chunks.py`.
+
+Ensure the repository contains the correct test and README versions.
+
+## Step 2 — Commit
+
+Commit the updated files.
+
+Record the commit hash.
+
+## Step 3 — Fresh clone
+
+Clone the repository into a new directory.
+
+Do not use the development working tree as the reproducibility test.
+
+## Step 4 — Verify hashes
+
+Check the four core files against the hashes in Section 12.
+
+Also verify the final benchmark script hash.
+
+## Step 5 — Check repository status
+
+Run:
+
+```bash
+git status --porcelain
+```
+
+It should produce no output before the tests.
+
+## Step 6 — Run tests
+
+```bash
+python3 -m unittest -v test_mini_ail test_native_planner_verifier
+```
+
+Record the complete output and environment.
+
+## Step 7 — Run the two benchmark sessions
+
+From the repository folder:
+
+```bash
+python3 bench_chunks.py run ../session1.json
+python3 bench_chunks.py run ../session2.json
+```
+
+The JSON outputs should be outside the repository so the working tree remains clean.
+
+## Step 8 — Compare sessions
+
+```bash
+python3 bench_chunks.py compare ../session1.json ../session2.json
+```
+
+## Step 9 — Confirm faster candidates
+
+If a candidate meets the faster criterion, run a third independent session before accepting that width as a planner preference.
+
+If a hash or test fails, stop and preserve the output. Do not proceed as if the milestone passed.
+
+---
+
+# 15. What the next benchmark should establish
+
+The purpose of the benchmark is not to prove that chunking is always beneficial.
+
+It should establish:
+
+- How execution time varies with chunk width.
+- How activation memory varies with chunk width.
+- Whether the best-performing width changes with workload size.
+- Whether a width that fits a memory budget also performs well.
+- Whether a performance advantage is reproducible.
+- Whether planning overhead is significant.
+- Whether a memory-saving strategy creates unacceptable execution overhead.
+
+The earlier experiment already suggests that the widest feasible chunk may not be the fastest.
+
+The planner's eventual decision should account for both memory constraints and measured execution cost.
+
+However, **do not modify planner selection logic based on the one small exploratory timing experiment.**
+
+The larger benchmark results should determine whether and how to introduce performance-aware selection.
+
+---
+
+# 16. The separate Deep track
+
+The project also has a related but distinct Deep track, concerned with computation, measurement and prediction.
+
+Relevant files include:
+
+- `blocks.py`
+- `blocks_torch*.py`
+- `compare_predictors.py`
+- `bench.py`
+- `chunked_ffn_experiment.py`
+- `deep.py`
+
+The original experiment attempted to use one computational definition for execution, FLOP counting, logical memory traffic, per-operation timing, calibration and prediction.
+
+## Reported CPU environment
+
+- PyTorch 2.10.0+cpu.
+- AMD EPYC 9V74.
+- One thread.
+- H=2048.
+- I=7168.
+- float32.
+- Independent weights.
+
+## Reported findings
+
+- Operation-sum prediction was within approximately 6% at batch sizes 12 and 24, across three fresh processes.
+- Whole-block prediction failed the 10% criterion at batch 12.
+- Batch-8 repeatability drift was approximately 15%.
+- FLOP-proportional scaling alone missed substantially, indicating a significant fixed per-run cost.
+
+The five-point calibration and batch-40 setup were exploratory.
+
+GPU execution was not tested.
+
+A `deep-verify.patch` was prepared but not applied. The `claim.json`, `evidence/` and end-to-end `verify-claim` run remained outstanding in the earlier status record.
+
+The Deep track should remain separate from Mini-AIL's current packaging and benchmark milestone.
+
+---
+
+# 17. Current status table
+
+| Component | Status |
+|---|---|
+| Canonical graph | Implemented |
+| DSL | Implemented |
+| Shape inference and validation | Implemented |
+| Dtype handling | Implemented |
+| Serialization | Implemented |
+| Analytical FLOPs and logical bytes | Implemented |
+| NumPy reference execution | Implemented |
+| Native planner | Implemented |
+| Dependency-aware reordering | Implemented |
+| Gated FFN fusion | Implemented |
+| Chunked fused execution | Implemented |
+| Budget-aware planning | Implemented |
+| Effects ordering | Implemented |
+| Standalone verifier prototype | 31/31 historically reported |
+| Native planner/verifier integration | Demonstrated experimentally |
+| Native corruption rejection | Demonstrated experimentally |
+| Numerical comparison on native execution path | Demonstrated for a small case |
+| Independent activation peak agreement | Demonstrated for a small case |
+| Latest demo and tests | 31/31 user-reported |
+| Latest four core file hashes | Supplied by user |
+| Exact clean-clone reproduction | Pending |
+| Latest benchmark script SHA | Supplied by user, not yet independently verified |
+| Revised script visible on GitHub main | Not established |
+| Two controlled benchmark sessions | Pending |
+| Third-session confirmation | Pending |
+| Independent workspace verification | Pending |
+| Canonical full-size execution | Not performed |
+| Canonical physical memory measurement | Not performed |
+| Larger performance matrix | Pending |
+| Performance-aware planner selection | Not implemented |
+| GPU | Not tested |
+| Deep verification claim | Pending |
+
+---
+
+# 18. Immediate next actions
+
+The order is deliberate.
+
+### Priority 1 — Establish the exact repository state
+
+Confirm that the repository contains:
+
+- The four files with the supplied hashes.
+- The revised `bench_chunks.py`.
+- The checksum manifest.
+- The updated README.
+- The native planner/verifier test.
+
+Record the committed revision.
+
+### Priority 2 — Verify the final benchmark artifact
+
+Expected script SHA-256:
+
+```text
+83007a98a7b7087001a6baab54182d63a1ba72e575a7a3f8a9955d59a1f3e057
+```
+
+Do not accidentally use the earlier version:
+
+```text
+a6e5fcd361106e1eee3691afd81617e8ef86433fc2a34d2f89e117961325a5f2
+```
+
+### Priority 3 — Fresh-clone verification
+
+Run the exact hash checks and full test suite from a clean clone.
+
+Preserve all output.
+
+### Priority 4 — Controlled performance experiments
+
+Run session 1 and session 2 using the frozen protocol.
+
+Compare the JSON files.
+
+Require a third session before accepting any faster chunk width.
+
+### Priority 5 — Evaluate planner selection
+
+Only after reproducible results exist should Mini-AIL's planner be considered for performance-aware chunk selection.
+
+---
+
+# 19. Project rules and research discipline
+
+The following principles should remain in force:
+
+1. One immutable canonical computation definition.
+2. Alternative execution plans must preserve canonical semantics.
+3. Independent verification must not trust planner self-certification.
+4. Correctness verification and cost evaluation are separate.
+5. Invalid plans cannot claim cost advantages.
+6. Analytical predictions are not measurements.
+7. Traced allocations are not automatically physical memory.
+8. Preserve failed experiments and their output.
+9. Freeze acceptance criteria before collecting results.
+10. Do not change tolerances or thresholds after seeing failures.
+11. Do not claim GPU support without GPU tests.
+12. Do not claim full-size execution when only planning was performed.
+13. Do not claim repository commits, hashes or clean-clone tests without evidence.
+14. Avoid architectural redesign until reproducibility and performance milestones are answered.
+15. Prefer implementation, execution, measurement and verification over repeated conceptual discussion.
+
+---
+
+# 20. Overall assessment
+
+Mini-AIL has made meaningful progress.
+
+The most important achievement is not simply that it can fuse an FFN or reduce an activation-memory estimate.
+
+It is the separation of:
+
+- Canonical computational meaning.
+- Candidate execution plans.
+- Independent verification.
+- Resource accounting.
+- Cost evaluation.
+- Plan selection.
+- Execution.
+
+That separation is the foundation of the larger research objective.
+
+The current work is at a transition point.
+
+The next step is not to add more architecture or claim broader intelligence. It is to prove that the existing implementation can be reproduced from an exact repository revision and then establish, through controlled experiments, how different execution plans behave.
+
+The earlier small timing experiment suggests a potentially useful relationship between chunk width, memory consumption and speed. The new benchmark protocol is designed to test that relationship without prejudging the outcome.
+
+**The immediate milestone is therefore: exact repository reproduction, followed by reproducible chunk-width performance measurements.**
+
+Once that is achieved, Mini-AIL will have a stronger foundation for moving from a computational graph and optimization prototype towards a genuinely adaptive machine-oriented execution substrate.
+
+**My assessment:** the project has reached a point where discipline of evidence matters more than adding features. The architecture is coherent enough to test. The next valuable result is not another design proposal; it is a clean-clone test report followed by two comparable benchmark sessions and, where justified, a third confirmation.
