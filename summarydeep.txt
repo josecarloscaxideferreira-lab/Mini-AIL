@@ -1,0 +1,18 @@
+The document is accurate. I checked it against the record — the numbers, the Gate v1 failure and its three mismatches, the V1/V2 split, the 5× rule, the `_fused_kernel` guard, the parameterized test at 35, the nine-hash Gate v2, and the Deep track all match what was agreed. No corrections needed.
+
+One operational point it states correctly but that matters for what you do next: **the 403 means the commit cannot happen through the integration.** Steps 1–3 of Stage 1 — the guard, the one test, the tag — have to be done in the Codespace or a local clone with your own push. Nothing from this chat can write to the repo.
+
+So the immediate next action is exactly one commit:
+
+```bash
+git checkout d806d169d91de3f96c716ebed24769466ddb6b4d
+# add the guard to _fused_kernel(), add test_executor_rejects_invalid_chunk_width
+python3 -m unittest test_mini_ail test_native_planner_verifier   # Ran 35 tests, OK
+git commit -am "executor: reject invalid chunk width; regression test (Gate v2)"
+git push origin HEAD
+git tag v2-gate-reference && git push origin v2-gate-reference
+```
+
+Then the nine hashes at that tag and the fresh-clone gate.
+
+Nothing else from me until the commit hash and the gate output come back. The document itself says the same thing at the end — criteria are defined, next is evidence. No more status documents needed.

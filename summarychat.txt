@@ -1,0 +1,470 @@
+# Project status — what we have actually established
+
+The work has become complicated because several things happened at once: Mini-AIL evolved, benchmark criteria were revised, integrity checks exposed a source-version mismatch, and a separate Deep verification track was waiting in the background.
+
+The important thing is that **we have not lost the original results or changed the benchmark outcomes to make them look better**. We have identified what is established, what has been decided, and what remains unfinished.
+
+I'll separate those carefully.
+
+# 1. Mini-AIL: the core architecture is established
+
+The fundamental design is clear and remains unchanged.
+
+Mini-AIL separates the computation definition from the execution plan:
+
+1. A canonical graph defines the computation.
+2. Candidate plans describe alternative execution strategies.
+3. An independent verifier checks those plans.
+4. Only verified plans proceed to cost evaluation.
+5. The planner selects a plan.
+6. The executor runs it.
+
+The most important architectural decisions are:
+
+- The canonical graph is the immutable source of truth.
+- Execution plans are alternatives, not replacements for the canonical graph.
+- The verifier must independently validate plans rather than trust planner claims.
+- Invalid plans must not receive cost advantages.
+- Predictions and measurements must remain distinguishable.
+
+The architecture is not the current problem. The remaining work is about reproducibility, validation and freezing the implementation.
+
+# 2. Mini-AIL: implementation and verification results
+
+We have two relevant source states.
+
+### Earlier implementation
+
+Historically reported:
+- 31/31 unit tests passed.
+- Native planner/verifier integration was exercised.
+- Corrupted plans were rejected.
+- Numerical outputs matched in the tested integration cases.
+- Activation-memory accounting was checked.
+
+These are useful historical results, but they do not prove that the newer source version passes the same checks.
+
+### Newer implementation
+
+The newer candidate is identified by:
+
+`d806d169d91de3f96c716ebed24769466ddb6b4d`
+
+It includes:
+- Partial fusion support.
+- Expanded tests, from 31 to 34.
+- A stricter native verifier tolerance: `atol` changed from `1e-5` to `1e-6`.
+
+The reported checks on this candidate are:
+
+| Check | Reported result |
+|---|---:|
+| Unit tests | 34/34 passed |
+| `mini_ail_verify.py` | 31/31 passed |
+| Native corruption mutations | All rejected |
+| Small-scale numerical comparison | 0/1,125 outside tolerance |
+| Unit-scale numerical comparison | 11/1,125 outside tolerance |
+| Traced memory above planned peak | 1,276–2,508 bytes |
+
+These are reported results from the candidate upload, not a fresh independent reproduction.
+
+### What the numerical results mean
+
+The 11/1,125 unit-scale numerical failures use:
+
+```python
+rtol=1e-4
+atol=1e-6
+```
+
+They are a separate numerical comparison against float64.
+
+They are **not failures of the V2 five-times rule**.
+
+That distinction matters. We must not combine two different numerical tests into one verdict.
+
+The 11 failures remain documented as a limitation. We have not decided to change their tolerance or redefine them as passing.
+
+# 3. Partial fusion: established direction, not yet frozen
+
+The newer planner introduces partial fusion.
+
+This matters because the earlier planner could fail to find a feasible plan even when fusing only some gated blocks would fit the memory budget.
+
+The newer planner reportedly:
+- Produces the same schedules as the previous planner for the three benchmark sizes.
+- Preserves the existing benchmark candidate schedules.
+- Passes the five-times numerical rule for every tested width.
+
+No new timings were collected.
+
+This is encouraging because it suggests the planner improvement did not disturb the existing benchmark choices.
+
+However, the newer planner has not yet passed the replacement integrity gate. Therefore, partial fusion is part of the candidate implementation, not yet a fully frozen reference.
+
+# 4. Chunk benchmark: Version 1 is historical and frozen
+
+The original benchmark, `bench_chunks.py`, remains unchanged.
+
+Its protocol was established:
+
+- One computational CPU thread.
+- Three benchmark sizes: small, medium and large.
+- Unfused, full-width and several chunk-width candidates.
+- Five warmups.
+- Twenty timed executions.
+- Median execution time.
+- Two independent sessions.
+- Randomized candidate order with fixed seed.
+- Planning time measured separately from execution time.
+
+The original numerical acceptance criterion was:
+
+```python
+np.allclose(candidate, reference, rtol=1e-4, atol=1e-5)
+```
+
+The performance classification was:
+
+- Faster: at least 5% faster in both sessions.
+- Slower: at least 5% slower in both sessions.
+- Equivalent: within 5% in both sessions.
+- Otherwise: inconclusive.
+
+A faster result remains provisional until a third independent session confirms it.
+
+### Historical V1 performance results
+
+| Size | Candidate | Session 1 | Session 2 | Classification |
+|---|---|---:|---:|---|
+| Small | Full fusion | 5.1% faster | 7.5% faster | Faster |
+| Small | Width 113 | 24.2% faster | 28.3% faster | Faster |
+| Small | Width 64 | 28.0% faster | 30.2% faster | Faster |
+| Small | Width 529 | 2.7% slower | 1.2% faster | Inconclusive |
+| Small | Width 256 | 1.6% slower | 3.9% slower | Inconclusive |
+| Small | Width 32 | 2.2% faster | 10.4% slower | Inconclusive |
+| Small | Width 8 | 160.3% slower | 144.9% slower | Slower |
+| Medium | Full fusion | 0.5% slower | 2.0% faster | Equivalent |
+| Large | Full fusion | 0.2% slower | 1.1% faster | Equivalent |
+
+These results remain historical V1 results. They cannot be used as V2 timing evidence.
+
+The small-width 113 and 64 candidates were provisionally faster and needed a third session before changing planner preferences.
+
+# 5. Numerical criterion: V2 five-times rule is frozen
+
+This was an important decision.
+
+The original V1 numerical check was too restrictive for the observed chunked computations.
+
+A separate investigation compared results against float64 and found that correct chunked computations could have error ratios as high as:
+
+| Size | Highest observed ratio |
+|---|---:|
+| Small | 1.28 |
+| Medium | 2.17 |
+| Large | 2.69 |
+
+A two-times rule would reject some of those observed correct computations.
+
+The chosen V2 rule is therefore five times:
+
+\[
+\max |y_{\text{candidate}}-y_{\text{float64}}|
+\leq
+5 \times
+\max |y_{\text{unfused}}-y_{\text{float64}}|
+\]
+
+Additional conditions:
+- If the unfused baseline error is zero, candidate error must also be zero.
+- NaN and infinity fail.
+- The rule is not to be relaxed after seeing benchmark results.
+
+There were also injected-fault tests:
+- Weights changed by 1 part in 10,000 produced a ratio around 150.
+- Missing columns and swapped weights produced ratios above 10,000.
+- A much smaller weight perturbation, 1 part in 1,000,000, produced ratios around 1.97–2.49.
+
+That last result is an acknowledged limitation: the five-times rule does not catch every small corruption.
+
+These fault tests were separate experiments. They have not been comprehensively rerun through `bench_chunks_v2.py`.
+
+**The five-times rule is frozen. V1 remains unchanged.**
+
+# 6. Version 2 benchmark script: prepared, not yet run
+
+A separate script, `bench_chunks_v2.py`, was created.
+
+This was the correct approach: preserve V1 and implement the revised numerical policy in a separate benchmark.
+
+The tested copy was reported to have SHA-256:
+
+`b8b678889d2455903aea3a3d0bfa474a7d284a13b2686c18a7e2b2c8481eff74`
+
+Reported checks include:
+- Zero-baseline handling.
+- NaN/infinity rejection.
+- Correct chunk widths passing the five-times rule.
+- Fake-clock testing of provisional performance classifications.
+- Refusal to compare V1 result files as V2 evidence.
+
+The V2 benchmark has not collected any new timings.
+
+The intended sequence is:
+
+```bash
+python3 bench_chunks_v2.py run ../v2_s1.json
+python3 bench_chunks_v2.py run ../v2_s2.json
+python3 bench_chunks_v2.py compare ../v2_s1.json ../v2_s2.json
+```
+
+A third session is needed only if a candidate is provisionally faster.
+
+**No V2 timing should happen before the new integrity gate passes.**
+
+# 7. Integrity gate: the old gate failed, and the replacement decision is explicit
+
+This is where much of the confusion arose.
+
+The original six-file gate expected these source hashes:
+
+| File | Old expected hash |
+|---|---|
+| `mini_ail.py` | `fbddadaf...` |
+| `test_mini_ail.py` | `9bf929b7...` |
+| `test_native_planner_verifier.py` | `d41f4dd6...` |
+| `README.md` | `c4ccda75...` |
+| `bench_chunks.py` | `83007a98...` |
+| `bench_chunks_v2.py` | `b8b67888...` |
+
+The newer candidate matched only three of the six.
+
+The three mismatches were:
+- `mini_ail.py`
+- `test_mini_ail.py`
+- `test_native_planner_verifier.py`
+
+The README and both benchmark scripts matched.
+
+This was not just a line-ending discrepancy. The source had evolved.
+
+Therefore:
+
+**Gate v1 is failed. It stays recorded as failed.**
+
+We agreed that replacing the old hashes silently would be wrong.
+
+Instead, Gate v2 explicitly adopts the newer implementation, with a documented reason:
+- No timings were collected before the source change.
+- The new planner reportedly preserves the three benchmark schedules.
+- Every width reportedly still passes the five-times rule.
+- The verifier tolerance became stricter.
+- The reported integration and numerical checks are documented.
+
+The replacement reference is to be the candidate commit **after** the chunk-width fix, not the original `d806d169` commit.
+
+# 8. The executor bug: identified, fix agreed, not yet fixed
+
+One genuine implementation defect was identified.
+
+The executor accepts an invalid chunk width such as `-1` and may return the input unchanged instead of rejecting the malformed plan.
+
+The planner does not produce this value under normal operation, but the executor must still defend itself against malformed plans.
+
+The agreed guard inside `_fused_kernel()` is:
+
+```python
+width = step.get("chunk")
+if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+    raise ValueError(f"chunk width must be a positive integer, got {width!r}")
+```
+
+This handles:
+- Zero.
+- Negative values.
+- Booleans.
+- Floats.
+- Strings.
+- `None`.
+- A missing `chunk` key.
+
+The regression test decision is also settled.
+
+**One parameterized test method**, not three separate methods:
+
+`test_executor_rejects_invalid_chunk_width`
+
+It will test:
+
+```python
+(0, -1, True, 1.5, "8", None)
+```
+
+using `subTest`.
+
+This means the expected test count is:
+
+**34 existing tests + 1 new method = 35 tests.**
+
+The number 35 must be written into the gate before running the tests.
+
+The fix has not been committed. The GitHub integration returned 403 for write operations. The actual source change and commit therefore need to happen in the Codespace.
+
+# 9. Gate v2: the agreed final procedure
+
+The reference point will be the commit containing the chunk-width fix on top of `d806d169`.
+
+The tag will be:
+
+`v2-gate-reference`
+
+Nine hashes will be calculated at that tag:
+
+1. `mini_ail.py`
+2. `test_mini_ail.py`
+3. `test_native_planner_verifier.py`
+4. `README.md`
+5. `bench_chunks.py`
+6. `bench_chunks_v2.py`
+7. `mini_ail_verify.py`
+8. `native_check.py`
+9. `planner_check.py`
+
+The gate must be tested from a fresh clone.
+
+Frozen pass conditions:
+
+| Requirement | Expected result |
+|---|---|
+| Nine source hashes | All match |
+| Unit tests | 35 passed |
+| Mini-AIL verifier | 31/31 |
+| Git working tree | Clean |
+| HEAD | Matches recorded gate commit |
+
+The gate documentation must preserve the history:
+- Gate v1 failed.
+- The reason for failure.
+- The explicit decision to adopt the newer implementation.
+- The new reference commit and hashes.
+- The fixed pass conditions.
+
+`tolerance_policy.py` is no longer required. The 11/1,125 numerical limitation is documented separately.
+
+`bench_chunks.py` must remain untouched.
+
+# 10. Deep: a separate verification track
+
+Deep is a separate project and should not be confused with Mini-AIL.
+
+The objective is to have one computational definition drive:
+- Execution.
+- FLOP counting.
+- Logical memory traffic.
+- Per-operation timing.
+- Calibration.
+- Prediction.
+
+Historical reported results include:
+- Operation-sum prediction within approximately 6% at batch sizes 12 and 24.
+- Whole-block prediction failing the 10% criterion at batch size 12.
+- Approximately 15% repeatability drift at batch size 8.
+- FLOP-proportional scaling missing by approximately 70% at batch size 8 and 35–40% at batch size 24.
+- CPU testing only; GPU remains untested.
+
+The `deep-verify.patch` was prepared but not applied.
+
+The `verify-claim` procedure has not been completed. There is no final Deep verification verdict to report.
+
+This track should follow the Mini-AIL benchmark milestone, not interrupt it.
+
+---
+
+# 11. What is actually solidified versus unfinished
+
+Here is the important summary.
+
+| Area | Status |
+|---|---|
+| Mini-AIL architecture | Established |
+| Canonical graph as source of truth | Established |
+| Independent plan verification | Established design |
+| Partial fusion | Implemented in newer candidate; not yet frozen |
+| Historical Mini-AIL tests | Reported passing |
+| New candidate tests | Reported 34/34 passing |
+| Native corruption rejection | Reported passing |
+| Unit-scale numerical limitation | Documented |
+| V1 benchmark protocol and results | Frozen historical evidence |
+| V1 source script | Must remain unchanged |
+| V2 five-times numerical rule | Frozen |
+| V2 benchmark script | Prepared and reportedly tested |
+| V2 timing sessions | Not run |
+| Old integrity gate | Failed and preserved |
+| Gate v2 decision | Agreed |
+| Invalid chunk-width bug | Identified |
+| Chunk-width fix | Not yet committed |
+| Regression-test count | Frozen at 35 |
+| Gate v2 tag and hashes | Not yet created |
+| Fresh-clone verification | Not yet completed |
+| Deep `verify-claim` | Not yet completed |
+| Final repository cleanup and freeze | Not yet completed |
+
+# 12. The actual remaining work
+
+There are only four major stages left.
+
+**Stage 1 — Finish and freeze Mini-AIL**
+
+- Apply the chunk-width guard.
+- Add the one parameterized regression test.
+- Commit and tag the fixed candidate.
+- Record nine hashes.
+- Pass the fresh-clone Gate v2.
+
+**Stage 2 — Run the real V2 benchmark**
+
+- Two independent sessions.
+- Compare results.
+- Third session only for provisional faster candidates.
+- Record actual V2 outcomes without changing the frozen criteria.
+
+**Stage 3 — Complete Deep verification**
+
+- Apply the verification patch.
+- Run `verify-claim` on the intended EPYC environment.
+- Record the actual verdict, including failures.
+- Commit the evidence.
+
+**Stage 4 — Clean and freeze**
+
+- Preserve benchmark evidence.
+- Preserve verifier evidence.
+- Record final commit references.
+- Mark what passed, what failed and what remains unsupported.
+
+No new architecture work is necessary to complete these stages.
+
+---
+
+## My overall assessment
+
+The project is in better shape than the volume of discussion might suggest.
+
+We have:
+- A defined architecture.
+- A functioning implementation with substantial reported verification.
+- A meaningful planner improvement.
+- Historical performance evidence.
+- A revised numerical criterion with a clear rationale.
+- A separate benchmark implementation.
+- An explicit replacement integrity-gate decision.
+- A small, well-defined executor defect to fix.
+
+The biggest remaining problem is **not the architecture or the mathematics**. It is establishing an unambiguous, reproducible source baseline and completing the experiments against that baseline.
+
+One principle should govern everything from here:
+
+**Do not change what counts as success after observing the next results.**
+
+The criteria are now sufficiently defined. The next work should produce evidence, not more process.
