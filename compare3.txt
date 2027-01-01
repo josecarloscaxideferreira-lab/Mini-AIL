@@ -1,0 +1,21 @@
+small  full     -2.5% -3.2% -1.0%  equivalent
+small  529      -2.7% -6.4% +0.7%  inconclusive
+small  256      +2.7% -1.2% +0.2%  equivalent
+small  113      -23.5% -23.3% -25.1%  faster (confirmed)
+small  64       -31.6% -29.0% -32.8%  faster (confirmed)
+small  32       -5.1% -2.9% -12.1%  inconclusive
+small  8        +138.2% +136.4% +130.8%  slower
+medium full     -1.2% -1.8% -2.0%  equivalent
+medium 529      +11.9% +8.5% +8.0%  slower
+medium 256      +14.1% +13.4% +14.5%  slower
+medium 113      +19.6% +18.4% +19.7%  slower
+medium 64       +3.0% +1.7% +3.7%  equivalent
+medium 32       +4.3% +18.3% -4.2%  inconclusive
+medium 8        +42.2% +44.7% +33.9%  slower
+large  full     -0.6% +1.2% -1.2%  equivalent
+large  529      +3.4% +2.7% +0.0%  equivalent
+large  256      +2.4% +3.4% +2.7%  equivalent
+large  113      +6.5% +2.8% +7.9%  inconclusive
+large  64       -5.0% -2.7% -6.7%  equivalent
+large  32       -5.3% -3.7% -5.9%  inconclusive
+large  8        +43.8% +42.8% +42.1%  slower

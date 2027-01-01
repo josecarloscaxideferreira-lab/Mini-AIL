@@ -1,0 +1,49 @@
+UNIT — valid plans (6)
+  PASS  plain plan                                           ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+  PASS  gated_mul plan (no covers)                           ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+  PASS  gated_mul plan (matching covers)                     ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+  PASS  fused_gate_mul plan                                  ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+  PASS  gated_matmul plan                                    ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+  PASS  multi-output plan (n6, n4)                           ok=True  canon=ok       feeds=random                 struct=ok                                 cov=ok                                           diff=0.0
+UNIT — structural (5)
+  PASS  dropped silu                                         ok=False canon=ok       feeds=random                 struct=step 3: arg 'n3' not defined yet   cov=None                                         diff=None
+  PASS  wrong order (n5 before n4)                           ok=False canon=ok       feeds=random                 struct=step 4: arg 'n4' not defined yet   cov=None                                         diff=None
+  PASS  duplicate output id                                  ok=False canon=ok       feeds=random                 struct=step 1: redefinition of 'n0'       cov=None                                         diff=None
+  PASS  plan outputs != graph outputs                        ok=False canon=ok       feeds=random                 struct=outputs ['n5'] != ['n6']           cov=ok                                           diff=None
+  PASS  step declared dtype mismatch                         ok=False canon=ok       feeds=random                 struct=step 0: declared dtype 'float16' ! cov=None                                         diff=None
+UNIT — coverage (4)
+  PASS  wrong wiring (up/gate matmuls swapped)               ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 1: op/args do not match canonical node  diff=None
+  PASS  declared covers != derived                           ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 3: declared covers ['n3'] != derived [' diff=None
+  PASS  gated_mul wrong args (no silu(n1))                   ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 3: no silu('n1')->multiply('n1',...) ma diff=None
+  PASS  gated_matmul up/gate swapped                         ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 1: multiply args ['n1', 'n3'] do not in diff=None
+UNIT — internal use (2)
+  PASS  gated_mul internal n3 has external use               ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 3: internal node issue: ['n3 used by n_ diff=None
+  PASS  gated_mul internal n3 is graph output                ok=False canon=ok       feeds=random                 struct=ok                                 cov=step 3: internal node issue: ['n3 is graph o diff=None
+UNIT — canonical validation (2)
+  PASS  canonical wrong declared shape                       ok=False canon=n2: decl feeds=None                   struct=None                               cov=None                                         diff=None
+  PASS  canonical wrong declared dtype                       ok=False canon=n2: decl feeds=None                   struct=None                               cov=None                                         diff=None
+UNIT — feed validation (4)
+  PASS  feed missing 'down'                                  ok=False canon=ok       feeds=missing feeds: ['down' struct=None                               cov=None                                         diff=None
+  PASS  feed extra id                                        ok=False canon=ok       feeds=unexpected feeds: ['ex struct=None                               cov=None                                         diff=None
+  PASS  feed wrong shape                                     ok=False canon=ok       feeds=feed input: shape (3,  struct=None                               cov=None                                         diff=None
+  PASS  feed wrong dtype                                     ok=False canon=ok       feeds=feed input: dtype floa struct=None                               cov=None                                         diff=None
+INTEGRATION — scheduler output accepted (4)
+  PASS  scheduler[plain] accepted                            ok=True  struct=ok                                       cov=ok                                           diff=0.0
+  PASS  scheduler[gated_mul] accepted                        ok=True  struct=ok                                       cov=ok                                           diff=0.0
+  PASS  scheduler[fused_gate_mul] accepted                   ok=True  struct=ok                                       cov=ok                                           diff=0.0
+  PASS  scheduler[gated_matmul] accepted                     ok=True  struct=ok                                       cov=ok                                           diff=0.0
+INTEGRATION — corrupted planner output rejected (4)
+  PASS  corrupt: gated_matmul up/gate swapped                ok=False struct=ok                                       cov=step 1: multiply args ['n1', 'n3'] do not in diff=None
+  PASS  corrupt: gated_mul args no silu                      ok=False struct=ok                                       cov=step 3: no silu('n1')->multiply('n1',...) ma diff=None
+  PASS  corrupt: plain up/gate args swapped                  ok=False struct=ok                                       cov=step 1: op/args do not match canonical node  diff=None
+  PASS  corrupt: gated_matmul plan drops add                 ok=False struct=ok                                       cov=canonical nodes not covered: ['n6']          diff=None
+
+==============================================================================
+UNIT TESTS        : 23/23
+INTEGRATION TESTS : 8/8
+TOTAL             : 31/31
+==============================================================================
+VERDICT: ALL TESTS PASSED
+  verifier accepts scheduler plans (plain + 3 fusions),
+  rejects corrupted plans, missing feeds, wrong shapes/dtypes,
+  uncovered canonical nodes, internal-node misuse, bad order.

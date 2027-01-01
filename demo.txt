@@ -1,0 +1,7 @@
+canonical FFN: 7 nodes
+  total FLOPs:  11,275,763,712
+  total bytes:  2,828,009,472
+executed small FFN: out (2, 512), finite=True
+canonical activation peak: 3,670,016
+  reordered:  3,014,656 (no chunking)
+  under 1 MiB: 1,048,512 (chunk 2,730)

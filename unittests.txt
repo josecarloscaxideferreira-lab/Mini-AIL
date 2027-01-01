@@ -1,0 +1,39 @@
+test_small_measurement (test_mini_ail.Benchmark.test_small_measurement) ... ok
+test_canonical_totals (test_mini_ail.Costs.test_canonical_totals) ... ok
+test_matmul_formula (test_mini_ail.Costs.test_matmul_formula) ... ok
+test_dropout_values (test_mini_ail.Effects.test_dropout_values) ... ok
+test_repeating_or_skipping_a_step_is_rejected (test_mini_ail.Effects.test_repeating_or_skipping_a_step_is_rejected) ... ok
+test_seed_is_required_and_reproducible (test_mini_ail.Effects.test_seed_is_required_and_reproducible) ... ok
+test_swapping_random_operations_is_rejected (test_mini_ail.Effects.test_swapping_random_operations_is_rejected) ... ok
+test_bad_feeds (test_mini_ail.Execution.test_bad_feeds) ... ok
+test_ffn_matches_independent_reference (test_mini_ail.Execution.test_ffn_matches_independent_reference) ... ok
+test_multiple_outputs_and_no_aliasing (test_mini_ail.Execution.test_multiple_outputs_and_no_aliasing) ... ok
+test_rmsnorm_large_values (test_mini_ail.Execution.test_rmsnorm_large_values) ... ok
+test_silu_extremes (test_mini_ail.Execution.test_silu_extremes) ... ok
+test_budgeted_run_matches_independent_reference (test_mini_ail.Memory.test_budgeted_run_matches_independent_reference) ... ok
+test_canonical_peaks (test_mini_ail.Memory.test_canonical_peaks) ... ok
+test_infeasible_and_invalid_budgets (test_mini_ail.Memory.test_infeasible_and_invalid_budgets) ... ok
+test_non_contiguous_feeds (test_mini_ail.Memory.test_non_contiguous_feeds) ... ok
+test_traced_memory_matches_plan (test_mini_ail.Memory.test_traced_memory_matches_plan) ... ok
+test_visible_intermediate_is_not_fused (test_mini_ail.Memory.test_visible_intermediate_is_not_fused) ... ok
+test_order_is_optimal_on_small_graphs (test_mini_ail.Ordering.test_order_is_optimal_on_small_graphs) ... ok
+test_reordering_is_bitwise_identical (test_mini_ail.Ordering.test_reordering_is_bitwise_identical) ... ok
+test_reordering_lowers_the_canonical_peak (test_mini_ail.Ordering.test_reordering_lowers_the_canonical_peak) ... ok
+test_rejected_sources (test_mini_ail.Parser.test_rejected_sources) ... ok
+test_fuses_only_the_block_that_needs_it (test_mini_ail.PartialFusion.test_fuses_only_the_block_that_needs_it) ... ok
+test_refuses_below_the_best_subset (test_mini_ail.PartialFusion.test_refuses_below_the_best_subset) ... ok
+test_subset_search_is_bounded (test_mini_ail.PartialFusion.test_subset_search_is_bounded) ... ok
+test_demo_output_matches_readme (test_mini_ail.Readme.test_demo_output_matches_readme) ... ok
+test_round_trip_is_deterministic (test_mini_ail.Serialization.test_round_trip_is_deterministic) ... ok
+test_unknown_fields_rejected (test_mini_ail.Serialization.test_unknown_fields_rejected) ... ok
+test_wrong_declared_shape_rejected (test_mini_ail.Serialization.test_wrong_declared_shape_rejected) ... ok
+test_predict (test_mini_ail.Tools.test_predict) ... ok
+test_time (test_mini_ail.Tools.test_time) ... ok
+test_verify (test_mini_ail.Tools.test_verify) ... ok
+test_corrupted_plans_are_rejected (test_native_planner_verifier.NativePlans.test_corrupted_plans_are_rejected) ... ok
+test_plans_are_valid_match_memory_and_numbers (test_native_planner_verifier.NativePlans.test_plans_are_valid_match_memory_and_numbers) ... ok
+
+----------------------------------------------------------------------
+Ran 34 tests in 1.340s
+
+OK

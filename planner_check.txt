@@ -1,0 +1,17 @@
+graphs                                         1000
+budgets                                        20496
+planned                                        19496
+planned by fusing only some blocks             1077
+refused                                        1000
+WRONG: over budget                             0
+WRONG: chunked although direct order fits      0
+WRONG: not the widest chunk that fits          0
+WRONG: partial although fusing all fits        0
+WRONG: more blocks fused than needed           0
+WRONG: a better-ranked subset exists           0
+WRONG: refused although a plan fits            0
+
+two-block example, least peak at chunk width 1:
+  both fused           65560
+  only the large one   33288
+  planner at 40,000:   fused ['y1'] peak 40000

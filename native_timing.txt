@@ -1,0 +1,14 @@
+B=8 H=512 I=1024, 30 repetitions (ms)
+  direct      chunk None   peak   131072 median    1.38 min    0.82 max    2.45  ratio 1.000
+  fused full  chunk 1024   peak   147456 median    1.28 min    0.80 max    1.58  ratio 0.927
+  64 KiB      chunk 170    peak    65472 median    1.27 min    0.97 max    1.90  ratio 0.923
+  56 KiB      chunk 85     peak    57312 median    1.40 min    1.06 max    1.90  ratio 1.015
+  plan()        median     0.61 ms
+  check_plan()  median    23.67 ms
+B=8 H=1024 I=16384, 30 repetitions (ms)
+  direct      chunk None   peak  2097152 median   73.20 min   65.93 max   84.00  ratio 1.000
+  fused full  chunk 16384  peak  1671168 median   73.19 min   63.96 max   82.99  ratio 1.000
+  1024 KiB    chunk 9898   peak  1048512 median   73.41 min   65.47 max   90.44  ratio 1.003
+  512 KiB     chunk 4437   peak   524256 median   73.42 min   64.08 max   84.87  ratio 1.003
+  plan()        median     0.80 ms
+  check_plan()  median  1003.88 ms
