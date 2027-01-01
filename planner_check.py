@@ -1,6 +1,6 @@
 """Compare mini_ail.plan() with an exhaustive search that shares none of its code.
 
-    python3 planner_check.py
+    python3 planner_check.py        (about 4 minutes; exit code 1 on any wrong decision)
 
 Small graphs only: every legal order, every chunk width and every subset of the
 gated blocks is enumerated, with memory computed here from the graph.
@@ -101,37 +101,60 @@ def candidates(graph):
     return blocks, out
 
 
-def judge(graph, tally, examples):
+def judge(graph, tally):
     blocks, found = candidates(graph)
     everything = frozenset(blocks)
+    shape = {x["id"]: x["shape"] for x in graph["inputs"] + graph["nodes"]}
+    inner = {f: shape[blocks[f][1][0]][1] for f in blocks}
     direct = found[frozenset(), None]
     peaks = sorted(set(found.values()))
-    budgets = sorted({p for p in peaks} | {p - 1 for p in peaks})
+    budgets = sorted(set(peaks) | {p - 1 for p in peaks})
     if len(budgets) > 40:
         budgets = budgets[::len(budgets) // 40 + 1] + [budgets[-1]]
+
+    def widest(fused, budget):
+        return max((w for (f, w), p in found.items() if f == fused and w and p <= budget),
+                   default=None)
+
     for budget in budgets:
         tally["budgets"] += 1
-        same_family = [w for (f, w), p in found.items()
-                       if f == everything and w and p <= budget]
+        fits = {f for (f, _), p in found.items() if p <= budget}
         try:
             plan = mini_ail.plan(graph, budget)
         except mini_ail.BudgetError:
             tally["refused"] += 1
-            if direct <= budget or same_family:
-                tally["WRONG: refused although its own family fits"] += 1
-                examples.append((graph, budget))
-            elif any(p <= budget for p in found.values()):
-                tally["refused although a partly fused plan fits"] += 1
-                examples.append((graph, budget))
+            if fits:
+                tally["WRONG: refused although a plan fits"] += 1
             continue
         tally["planned"] += 1
         if plan["peak_activation_bytes"] > budget:
             tally["WRONG: over budget"] += 1
-        if plan["chunk"] is not None:
-            if direct <= budget:
-                tally["WRONG: chunked although direct order fits"] += 1
-            elif plan["chunk"] != max(same_family):
-                tally["WRONG: not the widest chunk that fits"] += 1
+        chosen = frozenset(plan["fused"])
+        if plan["chunk"] is None:
+            continue
+        if direct <= budget:
+            tally["WRONG: chunked although direct order fits"] += 1
+            continue
+        width = min(plan["chunk"], max(inner[f] for f in chosen))
+        if width != widest(chosen, budget):
+            tally["WRONG: not the widest chunk that fits"] += 1
+        if chosen == everything:
+            continue
+        tally["planned by fusing only some blocks"] += 1
+        if everything in fits:
+            tally["WRONG: partial although fusing all fits"] += 1
+        fewest = min(len(f) for f in fits if f)
+        if len(chosen) != fewest:
+            tally["WRONG: more blocks fused than needed"] += 1
+            continue
+
+        def rank(f):
+            w = widest(f, budget)
+            passes = sum(-(-inner[b] // min(w, inner[b])) for b in f)
+            return passes, found[f, w]
+
+        if rank(chosen) != min(rank(f) for f in fits if len(f) == fewest):
+            tally["WRONG: a better-ranked subset exists"] += 1
 
 
 def block(i, x, hidden, inner, out):
@@ -164,6 +187,26 @@ def random_graph(seed):
     return mini_ail.build("\n".join(decl + body + ["output " + ", ".join(outputs)]))
 
 
+def several_blocks(seed):
+    """Two to four gated blocks with unlike sizes: where subsets matter."""
+    r = random.Random(seed)
+    m, h = r.choice([1, 2, 5]), r.choice([3, 8, 24])
+    decl, body, pool, outputs = [f"input x = [{m}, {h}]"], [], ["x"], []
+    for i in range(r.randint(2, 4)):
+        out = r.choice([h, h, 64, 256])
+        d, b = block(i, r.choice(pool), h, r.choice([1, 2, 8, 32, 64]), out)
+        decl += d
+        body += b
+        if out == h and r.random() < 0.7:
+            pool.append(f"y{i}")
+        else:
+            outputs.append(f"y{i}")
+    if pool[-1] != "x":
+        outputs.append(pool[-1])
+    outputs = list(dict.fromkeys(outputs)) or [pool[-1]]
+    return mini_ail.build("\n".join(decl + body + ["output " + ", ".join(outputs)]))
+
+
 def two_heads():
     """A block that must be chunked beside one that costs memory when fused."""
     d1, b1 = block(1, "x", 64, 8192, 64)
@@ -173,17 +216,17 @@ def two_heads():
 
 
 def main():
-    tally = {k: 0 for k in (
-        "graphs", "budgets", "planned", "refused",
+    names = (
+        "graphs", "budgets", "planned", "planned by fusing only some blocks", "refused",
         "WRONG: over budget", "WRONG: chunked although direct order fits",
-        "WRONG: not the widest chunk that fits",
-        "WRONG: refused although its own family fits",
-        "refused although a partly fused plan fits")}
-    examples = []
-    graphs = [random_graph(seed) for seed in range(300)]
-    for graph in graphs:
+        "WRONG: not the widest chunk that fits", "WRONG: partial although fusing all fits",
+        "WRONG: more blocks fused than needed", "WRONG: a better-ranked subset exists",
+        "WRONG: refused although a plan fits")
+    tally = {k: 0 for k in names}
+    for graph in ([random_graph(seed) for seed in range(300)]
+                  + [several_blocks(seed) for seed in range(700)]):
         tally["graphs"] += 1
-        judge(graph, tally, examples)
+        judge(graph, tally)
     for key, value in tally.items():
         print(f"{key:46} {value}")
 
@@ -196,7 +239,7 @@ def main():
         print(f"  {label:20} {least_peak(steps, graph['outputs'], shape)}")
     try:
         plan = mini_ail.plan(graph, 40_000)
-        print("  planner at 40,000:   planned", plan["peak_activation_bytes"])
+        print("  planner at 40,000:   fused", plan["fused"], "peak", plan["peak_activation_bytes"])
     except mini_ail.BudgetError as error:
         print("  planner at 40,000:   BudgetError:", error)
     return sum(v for k, v in tally.items() if k.startswith("WRONG"))

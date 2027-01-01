@@ -2,7 +2,8 @@
 """mini_ail_verify.py — Mini-AIL verifier v0.5.1, its stand-in scheduler and tests.
 
 Changes from mini_ail8.txt: the final matmul of a gated_matmul fusion must have
-its operands in order, and one test expectation was corrected.
+its operands in order, its output width may differ from its input width, and
+one test expectation was corrected.
 
     python3 mini_ail_verify.py
 
@@ -49,9 +50,10 @@ def shape_for(op, arg_shapes):
         if not all(len(s) == 2 for s in (up, gate, down, x)):
             raise ValueError("gated_matmul: rank-2 required")
         H, I = up
-        if gate != (H, I) or down != (I, H) or x[1] != H:
+        # The output width is down's; it need not equal the input width H.
+        if gate != (H, I) or down[0] != I or x[1] != H:
             raise ValueError(f"gated_matmul: incompatible {up},{gate},{down},{x}")
-        return (x[0], H)
+        return (x[0], down[1])
     raise ValueError(f"unknown op: {op}")
 
 

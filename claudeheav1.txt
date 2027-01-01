@@ -1,0 +1,24 @@
+About 0.3 s per graph on the multi-block set is suspicious. Timing old against new planning, and trying a 10-block worst case.
+
+That fixes the 25 s case. A budget just above the floor but below the true minimum could still be slow, so I'm sweeping every budget in that range for the worst time.
+
+The worst planning time across the sweep is 0.06 s. Since the planner changed, I'm rerunning the exhaustive check, in two halves to stay inside the time limit.
+
+`plan()` now fuses only some gated blocks when fusing all or none can't meet the budget. It's ready to upload as the five files here.
+
+- **No wrong decisions** in an exhaustive search over 20,496 budgets, 1,077 of them planned by partial fusion.
+- **Existing plans are unchanged.** On 1,300 graphs, 10,284 plans are identical to the old planner's, none was lost, and 341 budgets that were refused now get a plan.
+- **Partial plans run correctly.** All 610 that I executed matched direct output within your 1e-6 tolerance, on small graphs. All 34 repository tests pass.
+
+Two problems surfaced along the way. The verifier rejected 151 of those correct plans because it assumed a block's output width equals its input width, which I've fixed. Planning could also take 25 s for an impossible budget on independent blocks; it's now under 0.1 s, but subsets are searched only up to eight blocks.
+
+**Your benchmark sessions** are from the frozen revision 1, and the recorded file hashes match `main`:
+
+- At the small size, chunk widths 113 and 64 were 24–30% faster than unfused in both sessions, and width 8 was 145–160% slower.
+- At medium and large sizes every chunked width shows "failed numerics", as expected, so there's no speed result there.
+- These files can't be re-judged because they don't store outputs, so the `rejudge_chunks.py` proposed in `pythonfile.txt` would find nothing.
+- The recorded commit `b212867` isn't in your repository, so push it if you want the sessions traceable.
+
+For medium and large, settle on one numerical criterion first, then run two fresh sessions with `bench_chunks_v2.py`. `pythonfile.txt` proposes a third criterion; I'd use the one in revision 2.
+
+If you later switch to the keyed-dropout `mini_ail.py` from the zip, it will need this planner change too. Which of several feasible partial plans runs fastest is still unanswered: that's the cost-model work.

@@ -1,0 +1,87 @@
+All three points accepted — nine files, 5× rule untouched, no comment line in `expected.sha256`.
+
+The precaution about the three new hashes is the part that needs a procedure, so that "expected" is anchored to something rather than circularly defined as "whatever the clone says."
+
+### Pin the reference commit first
+
+The six known hashes determine **which commit** is the approved reference — the one where all six match. Find it:
+
+```bash
+# does the current tree match the six supplied hashes?
+sha256sum mini_ail.py test_mini_ail.py test_native_planner_verifier.py \
+          README.md bench_chunks.py bench_chunks_v2.py
+
+# expected:
+# fbddadaf...  mini_ail.py
+# 9bf929b7...  test_mini_ail.py
+# d41f4dd6...  test_native_planner_verifier.py
+# c4ccda75...  README.md
+# 83007a98...  bench_chunks.py
+# b8b67888...  bench_chunks_v2.py
+```
+
+Three outcomes:
+
+- **All six match the working tree** → commit any untracked/modified files so the tree is clean, then `git tag v2-gate-reference`. That commit is the reference.
+- **Not all match, but some commit does** → find it: `git log --oneline --all -- mini_ail.py` and `git show <c>:mini_ail.py | sha256sum` until all six agree. Checkout that commit, `git tag v2-gate-reference`.
+- **None match** → the supplied table doesn't describe any committed state. Stop. That's the gate failing before it starts.
+
+Only once `v2-gate-reference` exists do the three extra hashes get computed — at that tag:
+
+```bash
+git checkout v2-gate-reference
+sha256sum mini_ail_verify.py native_check.py planner_check.py
+```
+
+Those three values are now the approved expectations, because they come from the same commit the six are pinned to.
+
+### The nine-hash gate
+
+```bash
+# outside the clone
+cd ..
+cat > expected.sha256 <<'EOF'
+fbddadafad9282331c54bae14258ba84bd49c03fb08d6805d073b7d116983bff  mini_ail.py
+9bf929b764f27ac10e0e0697936d422a4edc863207dafa505bc66b718769e2f3  test_mini_ail.py
+d41f4dd68f06c7ea1b5b719db89f286b199e8b09ca88ab25c211e3ae0b11231a  test_native_planner_verifier.py
+c4ccda750e460cb31c1eda286557909e2729a9309869bbbbcbc1254feacc0304  README.md
+83007a98a7b7087001a6baab54182d63a1ba72e575a7a3f8a9955d59a1f3e057  bench_chunks.py
+b8b678889d2455903aea3a3d0bfa474a7d284a13b2686c18a7e2b2c8481eff74  bench_chunks_v2.py
+<sha256>  mini_ail_verify.py
+<sha256>  native_check.py
+<sha256>  planner_check.py
+EOF
+
+# fresh clone at the reference
+git clone <repo-url> gate-clone
+cd gate-clone
+git checkout v2-gate-reference
+
+sha256sum -c ../expected.sha256
+python3 -m unittest test_mini_ail test_native_planner_verifier
+git status --porcelain
+git rev-parse HEAD
+```
+
+Note: `python3 -m unittest test_mini_ail test_native_planner_verifier` will write `__pycache__/`. If that shows in `git status --porcelain`, either `.gitignore` covers it (preferred) or run with `PYTHONDONTWRITEBYTECODE=1`. Decide which **before** running — not after seeing the output.
+
+### Pass conditions
+
+| Check | Pass |
+|---|---|
+| `sha256sum -c` | nine `OK`, no `FAILED` |
+| unittest | `Ran N tests ... OK`, total 31 across both modules |
+| `git status --porcelain` | empty |
+| `git rev-parse HEAD` | equals the commit `v2-gate-reference` points to |
+
+Any failure → stop. No timings, no criterion changes.
+
+### Paste back
+
+- the nine `sha256sum -c` lines
+- both unittest summary lines (`Ran … tests` / `OK`)
+- `git status --porcelain` output (or "empty")
+- `git rev-parse HEAD`
+- the three extra hashes you computed at the tag
+
+Then the gate assessment is mechanical: all four true → proceed to Phase 2 (`bench_chunks_v2.py run` ×2, `compare`, conditional third).

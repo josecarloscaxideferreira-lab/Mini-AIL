@@ -4,6 +4,7 @@ Run "python3 mini_ail.py" for the demo and
 "python3 -m unittest -v" for the tests.
 """
 
+import itertools
 import json
 import math
 import re
@@ -661,8 +662,11 @@ def _match_gated(node, by_id, uses, outputs):
     return None
 
 
-def _steps(graph, chunk=None):
-    """The execution steps of a graph; chunk=None means no fusion."""
+def _steps(graph, chunk=None, only=None):
+    """The execution steps of a graph; chunk=None means no fusion.
+
+    only is a set of final node ids: fuse just those blocks (None: all).
+    """
 
     by_id = {node["id"]: node for node in graph["nodes"]}
     uses = {}
@@ -677,7 +681,7 @@ def _steps(graph, chunk=None):
         for node in graph["nodes"]:
             match = _match_gated(node, by_id, uses, set(graph["outputs"]))
 
-            if match:
+            if match and (only is None or node["id"] in only):
                 fused[node["id"]] = match
 
     skipped = {m for match in fused.values() for m in match["members"]}
@@ -861,10 +865,10 @@ def _best_order(steps, outputs, max_states=4096):
     return order
 
 
-def _schedule(graph, chunk):
+def _schedule(graph, chunk, only=None):
     """Source order, or a legal order with a lower peak if one is found."""
 
-    steps = _steps(graph, chunk)
+    steps = _steps(graph, chunk, only)
     better = _best_order(steps, set(graph["outputs"]))
 
     if better and _account(graph, better) < _account(graph, steps):
@@ -874,15 +878,114 @@ def _schedule(graph, chunk):
     return steps
 
 
+# Beyond this many gated blocks, subsets of them are not searched.
+MAX_PARTIAL_BLOCKS = 8
+
+
+def _floor(steps, outputs):
+    """No order of these steps can peak below this many bytes."""
+
+    size = {s["id"]: s["out_bytes"] for s in steps}
+    # A step needs its output, workspace and computed arguments at once.
+    at_once = max(
+        s["out_bytes"] + s["workspace_bytes"]
+        + sum(size[a] for a in set(s["args"]) if a in size)
+        for s in steps
+    )
+    # Every computed output is still held at the end.
+    return max(at_once, sum(size[o] for o in outputs if o in size))
+
+
+def _widest(graph, budget, only=None):
+    """The widest chunk that fits when the blocks in only are fused.
+
+    Returns ((chunk, steps, peak) or None, the smallest peak seen). The least
+    peak over all orders never decreases as the chunk widens. If the order
+    search gives up, the result still fits the budget but may not use the
+    widest chunk.
+    """
+
+    low, high = 1, max(
+        d for item in graph["inputs"] + graph["nodes"] for d in item["shape"]
+    )
+    found, smallest = None, None
+
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = _schedule(graph, middle, only)
+        size = _account(graph, candidate)
+        smallest = size if smallest is None else min(smallest, size)
+
+        if size <= budget:
+            found, low = (middle, candidate, size), middle + 1
+        else:
+            high = middle - 1
+
+    return found, smallest
+
+
+def _fuse_some(graph, budget):
+    """Fuse only some gated blocks, for when all of them will not fit.
+
+    Among the subsets that fit, takes the fewest blocks, then the fewest chunk
+    passes, then the lowest peak. The preference is a rule of thumb: nothing
+    here predicts which plan runs fastest.
+    """
+
+    shape = {x["id"]: x["shape"] for x in graph["inputs"] + graph["nodes"]}
+    blocks = [s["id"] for s in _steps(graph, 1) if s["kind"] == "gated_matmul"]
+    smallest = None
+
+    if len(blocks) > MAX_PARTIAL_BLOCKS:
+        return None, smallest
+
+    def passes(steps):
+        return sum(
+            -(-shape[s["args"][0]][1] // s["chunk"])
+            for s in steps if s["kind"] == "gated_matmul"
+        )
+
+    for count in range(1, len(blocks)):
+        best = None
+
+        for chosen in itertools.combinations(blocks, count):
+            only = set(chosen)
+
+            # Skip the order search when no order could fit.
+            if _floor(_steps(graph, 1, only), graph["outputs"]) > budget:
+                continue
+
+            # Width 1 needs the least memory, so it decides feasibility.
+            narrow = _schedule(graph, 1, only)
+            size = _account(graph, narrow)
+            smallest = size if smallest is None else min(smallest, size)
+
+            if size > budget:
+                continue
+
+            found = _widest(graph, budget, only)[0] or (1, narrow, size)
+            rank = (passes(found[1]), found[2])
+
+            if best is None or rank < best[0]:
+                best = (rank, found)
+
+        if best:
+            return best[1], smallest
+
+    return None, smallest
+
+
 def plan(graph, budget=None):
     """Choose a schedule whose activation peak is at most budget bytes.
 
     "Activations" are arrays allocated during execution, outputs included.
     Inputs, parameters, Python object overhead and BLAS internal buffers are
-    not counted. Tried in turn: source order; a reordering; and the gated
-    feed-forward pattern chunked with the widest chunk that fits. Operations
-    with effects keep their source order. BudgetError does not show that no
-    schedule of any kind exists.
+    not counted. Tried in turn: source order; a reordering; every gated
+    feed-forward block chunked with the widest chunk that fits; and chunking
+    only some of those blocks. Operations with effects keep their source
+    order. BudgetError does not show that no schedule of any kind exists: one
+    chunk width is shared, and the order search and the subset search are
+    both bounded.
     """
 
     graph = from_graph(graph)
@@ -899,32 +1002,20 @@ def plan(graph, budget=None):
             peak = _account(graph, steps)
 
         if peak > budget:
-            low, high = 1, max(
-                d for item in graph["inputs"] + graph["nodes"]
-                for d in item["shape"]
-            )
-            smallest = peak
+            found, narrowest = _widest(graph, budget)
+            smallest = min(peak, narrowest)
 
-            # The least peak over all orders never decreases as the chunk
-            # widens. If the order search gives up, the result still fits the
-            # budget but may not use the widest chunk.
-            while low <= high:
-                middle = (low + high) // 2
-                candidate = _schedule(graph, middle)
-                size = _account(graph, candidate)
-                smallest = min(smallest, size)
+            if found is None:
+                found, partial = _fuse_some(graph, budget)
+                smallest = smallest if partial is None else min(smallest, partial)
 
-                if size <= budget:
-                    chunk, steps, peak = middle, candidate, size
-                    low = middle + 1
-                else:
-                    high = middle - 1
-
-            if chunk is None:
+            if found is None:
                 raise BudgetError(
                     f"budget {budget} bytes; smallest peak found "
                     f"is {smallest} bytes"
                 )
+
+            chunk, steps, peak = found
 
     fused = [step["id"] for step in steps if step["kind"] == "gated_matmul"]
 

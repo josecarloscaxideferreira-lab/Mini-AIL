@@ -7,7 +7,7 @@ import copy, tracemalloc, unittest
 import numpy as np
 import mini_ail
 
-RTOL, ATOL = 1e-4, 1e-5            # fixed before running; change only with a written reason
+RTOL, ATOL = 1e-4, 1e-6            # as declared in plan_to_be_computed.txt
 OVERHEAD = 16 * 1024               # allowance for Python objects in traced memory
 
 def source(B, H, I):

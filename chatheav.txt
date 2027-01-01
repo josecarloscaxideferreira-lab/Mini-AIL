@@ -1,0 +1,61 @@
+Agreed. This resolves the provenance issue properly. The nine expected hashes will now be anchored to a specific Git commit, rather than being defined retrospectively from an arbitrary clone.
+
+### Approved procedure
+
+**1. Establish the reference commit**
+
+Check the six supplied hashes against the working tree and repository history.
+
+There are three possible outcomes:
+
+- All six match: establish the clean reference commit and tag it.
+- A historical commit matches all six: check out and tag that commit.
+- No commit matches: stop. The expected source state has not been established.
+
+**2. Pin the three additional files**
+
+Only after `v2-gate-reference` exists:
+
+```bash
+git checkout v2-gate-reference
+sha256sum mini_ail_verify.py native_check.py planner_check.py
+```
+
+These become the additional approved hashes.
+
+**3. Run the nine-hash gate in a fresh clone**
+
+Use the supplied `expected.sha256` and commands.
+
+One precaution: decide the `__pycache__` handling before running the tests. Prefer an existing `.gitignore`; alternatively use:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_mini_ail test_native_planner_verifier
+```
+
+### Acceptance criteria
+
+| Requirement | Expected |
+|---|---|
+| SHA-256 | 9/9 OK |
+| Unit tests | 31 passing |
+| Working tree | Clean |
+| Commit identity | Matches `v2-gate-reference` |
+| Additional hashes | Three recorded |
+
+Any failure stops the process. No timings and no numerical-rule modifications.
+
+### What happens next
+
+Once you provide the evidence, we assess the gate mechanically.
+
+If all conditions pass, proceed to:
+
+1. Version 2 session 1.
+2. Version 2 session 2.
+3. Compare sessions.
+4. Version 2 session 3 for provisionally faster candidates.
+
+The 5× rule remains frozen.
+
+**This is now the agreed Mini-AIL reproducibility protocol.**

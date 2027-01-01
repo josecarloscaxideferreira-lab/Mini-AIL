@@ -1,16 +1,15 @@
-"""Chunk-width benchmark, revision 2 (proposed; bench_chunks.py is unchanged).
+"""Chunk-width benchmark, VERSION 2.
+python3 bench_chunks_v2.py run ../v2_s1.json            (then ../v2_s2.json, ../v2_s3.json)
+python3 bench_chunks_v2.py compare S1.json S2.json [S3.json]    (--smoke: tiny size, not evidence)
 
-    python3 bench_chunks_v2.py run s1.json
-    python3 bench_chunks_v2.py run s2.json
-    python3 bench_chunks_v2.py compare s1.json s2.json     (--smoke: tiny, not evidence)
+Numerical rule: max|candidate - float64| <= 5 * max|unfused float32 - float64|.
+If the unfused error is zero, the candidate's must be zero too.
 
-Two changes from revision 1:
-1. Numerics are judged against a float64 reference, relative L2 error <= 1e-5.
-   The old check (allclose with unfused float32, atol 1e-5) is still recorded.
-   Reason: at H >= 2048 the unfused path itself fails the old tolerance against
-   float64, so the check could not tell chunking errors from float32 rounding.
-2. Result files no longer make the next session refuse to start. Every file in
-   FILES must be committed and no tracked file may be modified.
+Qualifications
+- Chosen AFTER seeing version 1 data; not pre-registered. Version 1 and its failures stand.
+- Injected faults were tried only at width 32: this is not comprehensive fault coverage.
+- A 1-in-1,000,000 weight change is below what this rule detected in the tested cases.
+- A width is "faster" only if a third independent session also shows it.
 """
 import os, sys
 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -18,13 +17,13 @@ for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 import hashlib, json, platform, random, statistics, subprocess, time, tracemalloc
 import numpy as np
 import mini_ail as m
-from test_native_planner_verifier import setup, check_structure
+from test_native_planner_verifier import setup, check_structure, evaluate
 
 SIZES = {"small": (8, 512, 1792), "medium": (8, 2048, 7168), "large": (8, 4096, 14336)}
 WIDTHS = ["full", 529, 256, 113, 64, 32, 8]
-WARMUP, TIMED, RTOL, ATOL, MARGIN, SEED = 5, 20, 1e-4, 1e-5, 0.05, 1234
-REL_L2_LIMIT = 1e-5
-FILES = ["mini_ail.py", "test_mini_ail.py", "test_native_planner_verifier.py", "README.md", "bench_chunks_v2.py"]
+WARMUP, TIMED, LIMIT, MARGIN, SEED = 5, 20, 5.0, 0.05, 1234
+RULE = "v2: max error against float64 <= 5 x unfused float32 error"
+FILES = ["mini_ail.py", "test_mini_ail.py", "test_native_planner_verifier.py", "README.md", "bench_chunks.py", "bench_chunks_v2.py"]
 
 def sh(*cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -37,25 +36,14 @@ def cpu():
         return platform.processor()
 
 def environment():
-    return {"commit": sh("git", "rev-parse", "HEAD"), "status": sh("git", "status", "--porcelain", "--untracked-files=no"),
+    return {"commit": sh("git", "rev-parse", "HEAD"), "status": sh("git", "status", "--porcelain"),
             "sha256": {f: hashlib.sha256(open(f, "rb").read()).hexdigest() for f in FILES},
             "python": platform.python_version(), "numpy": np.__version__, "cpu": cpu(),
-            "os": platform.platform(), "threads": 1, "seed": SEED}
+            "os": platform.platform(), "threads": 1, "seed": SEED, "rule": RULE}
 
 def output(graph, feeds, steps):
     y = m._execute(graph, feeds, steps)
     return next(iter(y.values())) if isinstance(y, dict) else y
-
-def reference64(feeds, block=1024):
-    """The FFN in float64, converting one slice of the weights at a time."""
-    x = feeds["input"].astype(np.float64)
-    n0 = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5)
-    total = x.copy()
-    for i in range(0, feeds["up"].shape[1], block):
-        gate = n0 @ feeds["gate"][:, i:i + block].astype(np.float64)
-        up = n0 @ feeds["up"][:, i:i + block].astype(np.float64)
-        total += (up * (gate / (1 + np.exp(-gate)))) @ feeds["down"][i:i + block].astype(np.float64)
-    return total
 
 def check_identity(requested, steps, K):
     """Stop if a candidate is not what its name says."""
@@ -85,13 +73,20 @@ def candidates(graph, K):
         out[str(w)] = {"steps": steps, "width": width, "planned": peak, timer: seconds, "times": []}
     return out
 
+def within_limit(error, unfused_error):
+    """False for NaN or infinite errors; a zero unfused error demands a zero error."""
+    return bool(np.isfinite(error) and np.isfinite(unfused_error) and error <= LIMIT * unfused_error)
+
+def exact_output(graph, feeds):
+    return evaluate(graph, {k: v.astype(np.float64) for k, v in feeds.items()})
+
 def run(sizes):
     result = {"environment": environment(), "sizes": {}}
     for name, dims in sizes.items():
         graph, feeds = setup(*dims)
         cand = candidates(graph, dims[2])
-        reference = output(graph, feeds, cand["unfused"]["steps"])
-        exact = reference64(feeds)
+        exact = exact_output(graph, feeds)
+        base = float(np.abs(output(graph, feeds, cand["unfused"]["steps"]) - exact).max())
         for c in cand.values():
             tracemalloc.start()
             before = tracemalloc.get_traced_memory()[0]
@@ -99,10 +94,9 @@ def run(sizes):
             y = output(graph, feeds, c["steps"])
             c["traced"] = tracemalloc.get_traced_memory()[1] - before
             tracemalloc.stop()
-            c["max_abs_error"] = float(np.abs(y - reference).max())
-            c["rel_l2_float64"] = float(np.linalg.norm(y - exact) / np.linalg.norm(exact))
-            c["pass"] = c["rel_l2_float64"] <= REL_L2_LIMIT
-            c["pass_revision_1"] = bool(np.allclose(y, reference, rtol=RTOL, atol=ATOL))
+            c["max_abs_error_vs_float64"] = error = float(np.abs(y - exact).max())
+            c["ratio"] = error / base if base else None
+            c["pass"] = within_limit(error, base)
         rng = random.Random(SEED)
         for r in range(WARMUP + TIMED):
             order = list(cand)
@@ -128,7 +122,7 @@ def verdict(a, b):
     return "inconclusive"
 
 def check_sessions(one, two):
-    for key in ("commit", "status", "sha256", "python", "numpy", "cpu", "os", "threads", "seed"):
+    for key in ("commit", "status", "sha256", "python", "numpy", "cpu", "os", "threads", "seed", "rule"):
         if one["environment"][key] != two["environment"][key]:
             sys.exit(f"sessions differ in {key}")
     def shape(run):
@@ -136,26 +130,36 @@ def check_sessions(one, two):
     if shape(one) != shape(two):
         sys.exit("sessions differ in sizes, candidates or widths")
 
-def compare(one, two):
-    check_sessions(one, two)
-    for name, cand in one["sizes"].items():
-        other = two["sizes"][name]
+def compare(*sessions):
+    first = sessions[0]
+    for other in sessions[1:]:
+        if first["environment"].get("rule") != RULE:
+            sys.exit("not version 2 results")
+        check_sessions(first, other)
+    for name, cand in first["sizes"].items():
         for k, c in cand.items():
             if k == "unfused": continue
-            a, b = (s[k]["median"] / s["unfused"]["median"] - 1 for s in (cand, other))
-            v = verdict(a, b) if c["pass"] and other[k]["pass"] else "failed numerics"
-            print(f"{name:6} {k:8} {a:+.1%} {b:+.1%}  {v}")
+            runs = [s["sizes"][name] for s in sessions]
+            d = [r[k]["median"] / r["unfused"]["median"] - 1 for r in runs]
+            v = verdict(*d[:2])
+            if not all(r[k]["pass"] for r in runs):
+                v = "failed numerics"
+            elif v == "faster":
+                v = ("provisionally faster: needs session 3" if len(d) == 2 else
+                     "faster (confirmed)" if d[2] <= -MARGIN else "not confirmed by session 3")
+            print(f"{name:6} {k:8} " + " ".join(f"{x:+.1%}" for x in d) + f"  {v}")
 
 if __name__ == "__main__":
     if sys.argv[1] == "compare":
-        compare(*(json.load(open(p)) for p in sys.argv[2:4]))
+        if len(sys.argv) not in (4, 5):
+            sys.exit("compare needs two or three session files")
+        compare(*(json.load(open(p)) for p in sys.argv[2:]))
     else:
         smoke = "--smoke" in sys.argv
         if not smoke and os.path.exists(sys.argv[2]):
             sys.exit("output file exists: keep every session")
         env = environment()
-        tracked = all(sh("git", "ls-files", "--error-unmatch", f) != "unavailable" for f in FILES)
-        if not smoke and (env["status"] != "" or env["commit"] == "unavailable" or not tracked):
+        if not smoke and (env["status"] != "" or env["commit"] == "unavailable"):
             sys.exit("real runs need a committed, clean git working tree")
         data = run({"smoke": (2, 64, 1024)} if smoke else SIZES)
         json.dump(data, open(sys.argv[2], "w"), indent=1)

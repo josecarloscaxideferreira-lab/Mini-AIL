@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tracemalloc
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -315,6 +316,52 @@ class Ordering(unittest.TestCase):
             checked += 1
 
         self.assertGreater(checked, 50)
+
+
+class PartialFusion(unittest.TestCase):
+    """Two gated blocks: one must be chunked, fusing the other costs memory."""
+
+    def setUp(self):
+        def block(i, inner, out):
+            return [f"param u{i} = [16, {inner}]", f"param g{i} = [16, {inner}]",
+                    f"param d{i} = [{inner}, {out}]", f"p{i} = matmul(x, u{i})",
+                    f"q{i} = matmul(x, g{i})", f"s{i} = silu(q{i})",
+                    f"r{i} = multiply(p{i}, s{i})", f"y{i} = matmul(r{i}, d{i})"]
+
+        self.graph = ail.build("\n".join(
+            ["input x = [2, 16]"] + block(1, 512, 16) + block(2, 1, 256)
+            + ["output y1, y2"]))
+        rng = np.random.default_rng(0)
+        self.feeds = {
+            item["id"]: rng.standard_normal(item["shape"], dtype=np.float32)
+            * np.float32(0.02)
+            for item in self.graph["inputs"]
+        }
+
+    def test_fuses_only_the_block_that_needs_it(self):
+        # Direct order needs 12,288 bytes and fusing both 4,120.
+        chosen = ail.plan(self.graph, budget=3000)
+        self.assertEqual(chosen["fused"], ["y1"])
+        self.assertLessEqual(chosen["peak_activation_bytes"], 3000)
+        direct = ail.run(self.graph, self.feeds)
+        out, traced = traced_run(self.graph, self.feeds, chosen["steps"])
+
+        for name, value in direct.items():
+            np.testing.assert_allclose(out[name], value, rtol=1e-4, atol=1e-6)
+
+        self.assertGreaterEqual(traced, chosen["peak_activation_bytes"])
+        self.assertLessEqual(
+            traced,
+            chosen["peak_activation_bytes"] + 4096 + 512 * len(chosen["steps"]))
+
+    def test_refuses_below_the_best_subset(self):
+        with self.assertRaises(ail.BudgetError):
+            ail.plan(self.graph, budget=2000)
+
+    def test_subset_search_is_bounded(self):
+        with mock.patch.object(ail, "MAX_PARTIAL_BLOCKS", 1):
+            with self.assertRaises(ail.BudgetError):
+                ail.plan(self.graph, budget=3000)
 
 
 class Effects(unittest.TestCase):
