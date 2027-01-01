@@ -1,0 +1,70 @@
+Correct on the bug — `0/0` exiting 0 is exactly the kind of false pass we're trying to prevent. Fixed:
+
+```python
+#!/usr/bin/env python3
+"""rejudge_chunks.py — apply frozen tolerance_policy to saved session*.json."""
+import json, sys, glob
+import numpy as np
+from tolerance_policy import compare
+
+REF = ("ref","reference","ref_f64","reference_f64","ref_float64")
+GOT = ("got","result","got_f32","result_f32","actual","output")
+
+
+def pairs(o, path=""):
+    out = []
+    if isinstance(o, dict):
+        for rk in REF:
+            for gk in GOT:
+                if rk in o and gk in o:
+                    try:
+                        out.append((path, np.asarray(o[rk], np.float64),
+                                    np.asarray(o[gk], np.float64)))
+                    except Exception:
+                        pass
+        for k, v in o.items():
+            out += pairs(v, f"{path}.{k}" if path else k)
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            out += pairs(v, f"{path}[{i}]")
+    return out
+
+
+def main(argv):
+    paths = argv or sorted(glob.glob("session*.json"))
+    if not paths:
+        sys.exit("NO session*.json FILES — cannot rejudge")
+    tot = ok = 0
+    fails = []
+    for p in paths:
+        d = json.load(open(p))
+        found = pairs(d)
+        print(f"{p}: {len(found)} (ref,got) pairs")
+        for where, r, g in found:
+            tot += 1
+            res = compare(r, g)
+            if res["ok"]:
+                ok += 1
+            else:
+                fails.append((p, where, res))
+    if tot == 0:
+        sys.exit("NO RAW ARRAY PAIRS FOUND — cannot rejudge saved sessions; "
+                 "instead patch bench_chunks_v2.py to call tolerance_policy.compare")
+    print(f"{ok}/{tot} within tolerance_policy (rel_l2<=1e-5 AND near-zero<=1e-5)")
+    for p, w, r in fails[:10]:
+        print(f"  FAIL {p} {w}: rel_l2={r.get('rel_l2')} near={r.get('near_abs_max')}")
+    return 0 if not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+```
+
+And yes — I can't run anything in your Codespace either. Same limitation as the other assistant: read access to the repo, no terminal. The four outputs I need back are exactly the ones listed:
+
+1. last lines of `mini_ail_verify.py`
+2. last lines of `native_check.py`
+3. `rejudge_chunks.py` summary line (or "NO RAW ARRAY PAIRS FOUND" → then patch `bench_chunks_v2.py` with `compare()["ok"]` and re-run)
+4. `verify-claim` verdict line from the EPYC
+
+Nothing else from me until those come back.
