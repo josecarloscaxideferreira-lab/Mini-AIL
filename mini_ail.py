@@ -603,6 +603,10 @@ def _kernel(node, args, rng=None):
 
 def _fused_kernel(step, u, g, d, a):
     """(a@u * silu(a@g)) @ d, computed over column blocks of u and g."""
+    width = step.get("chunk")
+    if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+        raise ValueError(f"chunk width must be a positive integer, got {width!r}")
+
     m, _ = a.shape
     k, n = d.shape
     out = np.zeros((m, n), np.float32)

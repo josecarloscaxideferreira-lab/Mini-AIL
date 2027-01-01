@@ -441,5 +441,14 @@ class Readme(unittest.TestCase):
         self.assertIn(out, (HERE / "README.md").read_text(encoding="utf-8"))
 
 
+class InvalidChunkWidth(unittest.TestCase):
+    def test_executor_rejects_invalid_chunk_width(self):
+        u = g = np.ones((4, 8), np.float32)
+        d, a = np.ones((8, 4), np.float32), np.ones((2, 4), np.float32)
+        for bad in (0, -1, True, 1.5, "8", None):
+            with self.subTest(chunk=bad), self.assertRaises(ValueError):
+                ail._fused_kernel({"chunk": bad}, u, g, d, a)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -204,10 +204,13 @@ def mutations():
 
     bad = copy.deepcopy(good)
     fused(bad)["chunk"] = -1
-    out = mini_ail._execute(graph, feeds, bad["steps"])["n6"]
-    print(f"executing chunk -1 anyway: no error; output equals the input: "
-          f"{np.array_equal(out, feeds['input'])}; allclose to reference: "
-          f"{np.allclose(out, want, rtol=RTOL, atol=ATOL)}")
+    try:
+        mini_ail._execute(graph, feeds, bad["steps"])
+    except ValueError as e:
+        print(f"executing chunk -1: refused ({e})")
+    else:
+        print("executing chunk -1: NOT refused")
+        all_rejected = False
     return all_rejected
 
 
