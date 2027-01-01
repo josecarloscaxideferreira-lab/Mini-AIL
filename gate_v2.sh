@@ -8,6 +8,9 @@ cd "$(git rev-parse --show-toplevel)"
 [ "$(git branch --show-current)" = main ] || { echo "STOP: not on main"; exit 1; }
 git pull --ff-only
 
+# 0. before touching anything: is this the code the kit was built for?
+sha256sum -c "$KIT/expected-before.sha256" || { echo "STOP: repository differs from the reviewed files; nothing was changed"; exit 1; }
+
 # 1. tidy, one file at a time
 mkdir -p archive evidence docs
 move() { dest=$1; shift; for f in "$@"; do [ -e "$f" ] || continue; git mv -- "$f" "$dest/"; done; }
