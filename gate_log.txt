@@ -1,0 +1,113 @@
+Already up to date.
+mini_ail.py: OK
+test_mini_ail.py: OK
+native_check.py: OK
+test_native_planner_verifier.py: OK
+README.md: OK
+bench_chunks.py: OK
+bench_chunks_v2.py: OK
+mini_ail_verify.py: OK
+planner_check.py: OK
+mini_ail.py: OK
+test_mini_ail.py: OK
+native_check.py: OK
+test_native_planner_verifier.py: OK
+README.md: OK
+bench_chunks.py: OK
+bench_chunks_v2.py: OK
+mini_ail_verify.py: OK
+planner_check.py: OK
+...................................
+----------------------------------------------------------------------
+Ran 35 tests in 2.330s
+
+OK
+TOTAL             : 31/31
+native plan: ['n0', 'n5', 'n6'], chunk 170, peak 65472
+accepted unmodified: True
+1 swap up and gate         rejected [v0.5 alone: rejects] coverage: step 1: multiply args ['n1', 'n3'] do not include matmul('n0','gate') and s
+2 remove an operation      rejected [v0.5 alone: rejects] coverage: canonical nodes not covered: ['n6']
+3 change fused input       rejected [v0.5 alone: rejects] coverage: step 1: multiply args ['n1', 'n3'] do not include matmul('input','up') and 
+4 chunk width 0            rejected [v0.5 alone: accepts] metadata: n5: chunk width 0 outside 1..1024
+4 chunk width -1           rejected [v0.5 alone: accepts] metadata: n5: chunk width -1 outside 1..1024
+4 chunk width too large    rejected [v0.5 alone: accepts] metadata: n5: chunk width 1025 outside 1..1024
+5 false out_bytes          rejected [v0.5 alone: accepts] metadata: n5: out_bytes 1 != 16384
+6 false workspace          rejected [v0.5 alone: accepts] metadata: n5: workspace_bytes 1 != 32704
+7 false peak               rejected [v0.5 alone: accepts] metadata: peak 1 != 65472
+8 break a dependency       rejected [v0.5 alone: rejects] structural: step 1: arg 'n5' not defined yet
+9 reversed final operands  rejected step 1: output is not matmul(product, 'down'): ['down', 'n4']
+executing chunk -1: refused (chunk width must be a positive integer, got -1)
+[main acc7a08] tidy; reject invalid chunk width; Gate v2 record
+ 55 files changed, 35 insertions(+), 4 deletions(-)
+ rename 1mini_ail.py => archive/1mini_ail.py (100%)
+ rename Mini-AIL-main.zip => archive/Mini-AIL-main.zip (100%)
+ rename Mini_AIL.py => archive/Mini_AIL.py (100%)
+ rename ReadMe.txt => archive/ReadMe.txt (100%)
+ rename ReadMe2.txt => archive/ReadMe2.txt (100%)
+ rename bench_chunks-1.py => archive/bench_chunks-1.py (100%)
+ rename bench_chunks_final_83007a98.zip => archive/bench_chunks_final_83007a98.zip (100%)
+ rename bench_chunks_v2.zip => archive/bench_chunks_v2.zip (100%)
+ rename blocks.py => archive/blocks.py (100%)
+ rename blocks_torch-1.py => archive/blocks_torch-1.py (100%)
+ rename blocks_torch-2.py => archive/blocks_torch-2.py (100%)
+ rename blocks_torch.py => archive/blocks_torch.py (100%)
+ rename chatheav.txt => archive/chatheav.txt (100%)
+ rename chunked_ffn_experiment.py => archive/chunked_ffn_experiment.py (100%)
+ rename claudeheav.txt => archive/claudeheav.txt (100%)
+ rename claudeheav1.txt => archive/claudeheav1.txt (100%)
+ rename compare_predictors.py => archive/compare_predictors.py (100%)
+ rename deepheav.txt => archive/deepheav.txt (100%)
+ rename deepseek_bash_20261230_64ec35.sh => archive/deepseek_bash_20261230_64ec35.sh (100%)
+ rename deepseek_markdown_20261229_dfbbcd.md => archive/deepseek_markdown_20261229_dfbbcd.md (100%)
+ rename deepseek_markdown_20261230_999512.md => archive/deepseek_markdown_20261230_999512.md (100%)
+ rename deepseek_python_20261229_4a12a8.py => archive/deepseek_python_20261229_4a12a8.py (100%)
+ rename deepseek_python_20261230_22048e.py => archive/deepseek_python_20261230_22048e.py (100%)
+ rename files (1).zip => archive/files (1).zip (100%)
+ rename files-1.zip => archive/files-1.zip (100%)
+ rename files.zip => archive/files.zip (100%)
+ rename mini-ail (1).zip => archive/mini-ail (1).zip (100%)
+ rename mini-ail-all.patch => archive/mini-ail-all.patch (100%)
+ rename mini-ail-merge.patch => archive/mini-ail-merge.patch (100%)
+ rename mini-ail-merged.zip => archive/mini-ail-merged.zip (100%)
+ rename mini-ail-steps1-4.patch => archive/mini-ail-steps1-4.patch (100%)
+ rename mini-ail-steps1-6.patch => archive/mini-ail-steps1-6.patch (100%)
+ rename mini-ail-update.zip => archive/mini-ail-update.zip (100%)
+ rename mini-ail.zip => archive/mini-ail.zip (100%)
+ rename mini_ail3.txt => archive/mini_ail3.txt (100%)
+ rename mini_ail4.txt => archive/mini_ail4.txt (100%)
+ rename mini_ail5.txt => archive/mini_ail5.txt (100%)
+ rename mini_ail6.txt => archive/mini_ail6.txt (100%)
+ rename mini_ail7.txt => archive/mini_ail7.txt (100%)
+ rename mini_ail8.txt => archive/mini_ail8.txt (100%)
+ rename one-block-1.zip => archive/one-block-1.zip (100%)
+ rename one-block.zip => archive/one-block.zip (100%)
+ rename plan_to_be_computed.txt => archive/plan_to_be_computed.txt (100%)
+ rename pythonfile.txt => archive/pythonfile.txt (100%)
+ rename readmeinstr.txt => archive/readmeinstr.txt (100%)
+ rename summary.txt => archive/summary.txt (100%)
+ rename summary1.txt => archive/summary1.txt (100%)
+ rename summary_mini_ail.txt => archive/summary_mini_ail.txt (100%)
+ create mode 100644 docs/GATE.md
+ rename numerical_equivalence.csv => evidence/numerical_equivalence.csv (100%)
+ rename session1.json => evidence/session1.json (100%)
+ rename session2.json => evidence/session2.json (100%)
+To /home/claude/n/g/remote.git
+   4d01b42..acc7a08  main -> main
+ * [new tag]         v2-gate-reference -> v2-gate-reference
+mini_ail.py: OK
+test_mini_ail.py: OK
+native_check.py: OK
+test_native_planner_verifier.py: OK
+README.md: OK
+bench_chunks.py: OK
+bench_chunks_v2.py: OK
+mini_ail_verify.py: OK
+planner_check.py: OK
+...................................
+----------------------------------------------------------------------
+Ran 35 tests in 2.195s
+
+OK
+TOTAL             : 31/31
+GATE PASSED at acc7a0871ba3cfc3e32d1d22368a38c797dd8b2d
+clone: /tmp/tmp.UFYsbOFa0N/clone

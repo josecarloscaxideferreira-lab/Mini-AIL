@@ -1,21 +1,21 @@
-small  full     -2.5% -3.2% -1.0%  equivalent
-small  529      -2.7% -6.4% +0.7%  inconclusive
-small  256      +2.7% -1.2% +0.2%  equivalent
-small  113      -23.5% -23.3% -25.1%  faster (confirmed)
-small  64       -31.6% -29.0% -32.8%  faster (confirmed)
-small  32       -5.1% -2.9% -12.1%  inconclusive
-small  8        +138.2% +136.4% +130.8%  slower
-medium full     -1.2% -1.8% -2.0%  equivalent
-medium 529      +11.9% +8.5% +8.0%  slower
-medium 256      +14.1% +13.4% +14.5%  slower
-medium 113      +19.6% +18.4% +19.7%  slower
-medium 64       +3.0% +1.7% +3.7%  equivalent
-medium 32       +4.3% +18.3% -4.2%  inconclusive
-medium 8        +42.2% +44.7% +33.9%  slower
-large  full     -0.6% +1.2% -1.2%  equivalent
-large  529      +3.4% +2.7% +0.0%  equivalent
-large  256      +2.4% +3.4% +2.7%  equivalent
-large  113      +6.5% +2.8% +7.9%  inconclusive
-large  64       -5.0% -2.7% -6.7%  equivalent
-large  32       -5.3% -3.7% -5.9%  inconclusive
-large  8        +43.8% +42.8% +42.1%  slower
+small  full     -3.5% -10.1% -8.9%  inconclusive
+small  529      -4.0% -6.7% -9.6%  inconclusive
+small  256      +5.9% -3.6% -1.8%  inconclusive
+small  113      -10.6% -15.9% -11.0%  faster (confirmed)
+small  64       -17.7% -16.1% -12.3%  faster (confirmed)
+small  32       +20.9% +13.7% +25.6%  slower
+small  8        +116.7% +139.9% +169.7%  slower
+medium full     -0.1% +0.6% +1.1%  equivalent
+medium 529      +1.7% -3.3% +4.7%  equivalent
+medium 256      +9.9% +8.4% +14.0%  slower
+medium 113      +15.4% +3.9% +16.8%  inconclusive
+medium 64       +1.0% -8.5% +10.5%  inconclusive
+medium 32       +6.9% -14.3% +7.8%  inconclusive
+medium 8        +56.2% +25.2% +56.0%  slower
+large  full     -0.8% +0.5% +0.7%  equivalent
+large  529      -6.8% +2.2% -0.3%  inconclusive
+large  256      +4.3% +7.2% +5.7%  inconclusive
+large  113      +0.6% +12.5% +10.9%  inconclusive
+large  64       -9.8% +2.0% -2.7%  inconclusive
+large  32       -7.2% +12.1% -0.2%  inconclusive
+large  8        +31.4% +43.7% +42.6%  slower
