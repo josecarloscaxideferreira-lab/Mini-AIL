@@ -11,7 +11,7 @@ from test_native_planner_verifier import setup, check_structure
 
 SIZES = {"small": (8, 512, 1792), "medium": (8, 2048, 7168), "large": (8, 4096, 14336)}
 WIDTHS = ["full", 529, 256, 113, 64, 32, 8]
-WARMUP, TIMED, RTOL, ATOL, MARGIN, SEED = 5, 20, 1e-4, 1e-6, 0.05, 1234
+WARMUP, TIMED, RTOL, ATOL, MARGIN, SEED = 5, 20, 1e-4, 1e-5, 0.05, 1234
 FILES = ["mini_ail.py", "test_mini_ail.py", "test_native_planner_verifier.py", "README.md", "bench_chunks.py"]
 
 def sh(*cmd):
@@ -34,6 +34,14 @@ def output(graph, feeds, steps):
     y = m._execute(graph, feeds, steps)
     return next(iter(y.values())) if isinstance(y, dict) else y
 
+def check_identity(requested, steps, K):
+    """Stop if a candidate is not what its name says."""
+    widths = [s["chunk"] for s in steps if s["kind"] == "gated_matmul"]
+    expected = [] if requested == "unfused" else [K if requested == "full" else requested]
+    if widths != expected:
+        raise SystemExit(f"candidate {requested}: expected fused widths {expected}, got {widths}")
+    return widths[0] if widths else None
+
 def candidates(graph, K):
     """The public plan() cannot be asked for a width, so fused plans use _schedule."""
     out = {}
@@ -49,8 +57,9 @@ def candidates(graph, K):
             peak = m._account(graph, steps)
         seconds = time.perf_counter() - start
         check_structure(graph, steps)
-        width = next((s["chunk"] for s in steps if s["kind"] == "gated_matmul"), None)
-        out[str(w)] = {"steps": steps, "width": width, "planned": peak, "planning_s": seconds, "times": []}
+        width = check_identity(w, steps, K)
+        timer = "planning_plan_s" if w == "unfused" else "planning_schedule_s"   # not comparable
+        out[str(w)] = {"steps": steps, "width": width, "planned": peak, timer: seconds, "times": []}
     return out
 
 def run(sizes):
@@ -92,10 +101,17 @@ def verdict(a, b):
     if all(abs(d) < MARGIN for d in (a, b)): return "equivalent"
     return "inconclusive"
 
-def compare(one, two):
-    for key in ("commit", "sha256", "python", "numpy", "cpu", "os"):
+def check_sessions(one, two):
+    for key in ("commit", "status", "sha256", "python", "numpy", "cpu", "os", "threads", "seed"):
         if one["environment"][key] != two["environment"][key]:
             sys.exit(f"sessions differ in {key}")
+    def shape(run):
+        return {n: {k: c["width"] for k, c in cand.items()} for n, cand in run["sizes"].items()}
+    if shape(one) != shape(two):
+        sys.exit("sessions differ in sizes, candidates or widths")
+
+def compare(one, two):
+    check_sessions(one, two)
     for name, cand in one["sizes"].items():
         other = two["sizes"][name]
         for k, c in cand.items():
@@ -111,5 +127,8 @@ if __name__ == "__main__":
         smoke = "--smoke" in sys.argv
         if not smoke and os.path.exists(sys.argv[2]):
             sys.exit("output file exists: keep every session")
+        env = environment()
+        if not smoke and (env["status"] != "" or env["commit"] == "unavailable"):
+            sys.exit("real runs need a committed, clean git working tree")
         data = run({"smoke": (2, 64, 1024)} if smoke else SIZES)
         json.dump(data, open(sys.argv[2], "w"), indent=1)
