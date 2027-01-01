@@ -1,0 +1,116 @@
+You don't need a new one — the **Codespace you already created** is the terminal. What's missing isn't a terminal; it's that the commands have to be typed by you there, because nothing in this chat or the other assistants can push to GitHub (the 403).
+
+Here is exactly what to do in that Codespace, in order, and what comes back.
+
+---
+
+## Terminal A — your Codespace (Mini-AIL repo)
+
+This is the GitHub Codespaces browser window from earlier. Open it → hamburger menu → **Terminal → New Terminal**.
+
+### A1. Get to the right commit and apply the fix
+
+```bash
+cd /workspaces/Mini-AIL        # or wherever the repo is in the codespace
+git fetch origin
+git checkout d806d169d91de3f96c716ebed24769466ddb6b4d
+```
+
+Edit two files (Codespace file explorer or `nano`):
+- `mini_ail.py` — guard at top of `_fused_kernel`
+- `test_mini_ail.py` — one new test method `test_executor_rejects_invalid_chunk_width`
+
+### A2. Run the tests, commit, push, tag
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_mini_ail test_native_planner_verifier
+# must say: Ran 35 tests ... OK
+git add mini_ail.py test_mini_ail.py
+git commit -m "executor: reject invalid chunk width; 1 regression test (Gate v2)"
+git push origin HEAD
+git tag v2-gate-reference
+git push origin v2-gate-reference
+```
+
+### A3. Nine hashes + commit record
+
+```bash
+git rev-parse HEAD > /tmp/v2-gate-commit.txt
+sha256sum mini_ail.py test_mini_ail.py test_native_planner_verifier.py \
+          README.md bench_chunks.py bench_chunks_v2.py \
+          mini_ail_verify.py native_check.py planner_check.py \
+        > /tmp/expected-v2.sha256
+cat /tmp/v2-gate-commit.txt
+cat /tmp/expected-v2.sha256
+```
+
+### A4. Fresh clone gate
+
+```bash
+cd /tmp
+git clone <your-repo-url> gate-clone
+cd gate-clone
+git checkout v2-gate-reference
+sha256sum -c /tmp/expected-v2.sha256
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_mini_ail test_native_planner_verifier
+PYTHONDONTWRITEBYTECODE=1 python3 mini_ail_verify.py
+git status --porcelain
+git rev-parse HEAD
+```
+
+### A5. If the gate passes — V2 sessions
+
+```bash
+python3 bench_chunks_v2.py run /tmp/v2_s1.json
+python3 bench_chunks_v2.py run /tmp/v2_s2.json
+python3 bench_chunks_v2.py compare /tmp/v2_s1.json /tmp/v2_s2.json
+```
+
+---
+
+## Terminal B — same Codespace, Deep repo
+
+Either a second Codespace for `Deep-` or clone it into the same one:
+
+```bash
+cd /workspaces
+git clone <Deep-repo-url> Deep-
+cd Deep-
+git am <your-path>/deep-verify.patch
+rm -f torch_calib.json report.json
+export H=2048 I=7168
+python3 deep.py verify-claim claim.json evidence/
+```
+
+Note: the Codespace has **PyTorch preinstalled on the standard image**? Not always — if `import torch` fails:
+
+```bash
+pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+If you want the exact EPYC numbers, Codespaces' CPU is not the EPYC 9V74. Either accept a different CPU and record its model (the setup string in the calibration will capture it), or run this one on the EPYC you used before. The claim is setup-bound; it will refuse if the setup string differs.
+
+---
+
+## What to paste back
+
+From Terminal A:
+- `Ran 35 tests` / `OK`
+- the nine `sha256sum -c` lines
+- `31/31` from `mini_ail_verify.py`
+- `git status --porcelain` output or "empty"
+- `git rev-parse HEAD` and the value in `/tmp/v2-gate-commit.txt`
+- the `compare` output (V2 sessions)
+
+From Terminal B:
+- the `verify-claim` verdict line and the commit hash of the `evidence/` commit
+
+---
+
+## What is *not* needed
+
+- No new local machine, no installs beyond `torch` if missing.
+- No API tokens for GitHub (the Codespace is already authenticated as you — that's why `git push` works there and the 403 happens only through the integration).
+- No other terminal, no second machine, no paid plan beyond Codespaces' free hours.
+
+One caution: Codespaces stops after ~30 min idle; commits and tags pushed to the remote survive, the local `/tmp` files don't. Push, then copy the hash values into the chat.
